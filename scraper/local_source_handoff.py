@@ -228,10 +228,41 @@ def publish_source(source_json, repo=REPOSITORY):
     resolve_local_source_bounds(end, 90, now_utc=publish_now)
     _validate_capture_time(source['captured_at'], publish_now)
     _gh(['api', '--hostname', 'github.com', endpoint, '--method', 'PUT', '--input', '-'], payload)
-    remote = _gh(['api', '--hostname', 'github.com', endpoint + '?ref=main',
-                  '-H', 'Accept: application/vnd.github.raw+json'])
-    if remote is None or len(remote) > MAX_COMPRESSED or hashlib.sha256(remote).hexdigest() != digest:
-        raise RuntimeError('Remote source verification failed; no dispatch performed')
+    # Keep gzip bytes out of gh's raw stdout transport: resolve the exact target,
+    # then retrieve that immutable blob as JSON/base64 from the allowlisted repo.
+    try:
+        metadata_json = _gh(['api', '--hostname', 'github.com', endpoint + '?ref=main'])
+        if metadata_json is None:
+            raise ValueError('Missing remote metadata')
+        metadata = json.loads(metadata_json, object_pairs_hook=_unique_keys, parse_constant=_reject_constant)
+        sha, size = metadata['sha'], metadata['size']
+        if (not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{40}', sha)
+                or type(size) is not int or not 0 < size <= MAX_COMPRESSED
+                or size != len(compressed)):
+            raise ValueError('Invalid remote metadata')
+        blob_json = _gh(['api', '--hostname', 'github.com', f'repos/{REPOSITORY}/git/blobs/{sha}'])
+        if blob_json is None:
+            raise ValueError('Missing remote blob')
+        blob = json.loads(blob_json, object_pairs_hook=_unique_keys, parse_constant=_reject_constant)
+        if (blob['sha'] != sha or type(blob['size']) is not int or blob['size'] != size
+                or blob['encoding'] != 'base64' or not isinstance(blob['content'], str)):
+            raise ValueError('Invalid remote blob')
+        encoded = blob['content']
+        encoded_size = 4 * ((size + 2) // 3)
+        # Permit protocol LF wrapping only, with a finite pre-decode bound.
+        if len(encoded) > 2 * encoded_size:
+            raise ValueError('Oversize remote blob')
+        encoded = encoded.replace('\n', '').encode('ascii')
+        if len(encoded) != encoded_size:
+            raise ValueError('Invalid remote blob length')
+        remote = base64.b64decode(encoded, validate=True)
+        if (len(remote) != size or len(remote) > MAX_COMPRESSED
+                or base64.b64encode(remote) != encoded
+                or hashlib.sha256(remote).hexdigest() != digest
+                or hashlib.sha1(b'blob ' + str(size).encode('ascii') + b'\0' + remote).hexdigest() != sha):
+            raise ValueError('Remote blob mismatch')
+    except (ValueError, TypeError, KeyError, RecursionError):
+        raise RuntimeError('Remote source verification failed; no dispatch performed') from None
     # The workflow is pinned to the available index, not the UTC calendar date.
     dispatch_now = _utcnow()
     resolve_local_source_bounds(end, 90, now_utc=dispatch_now)
