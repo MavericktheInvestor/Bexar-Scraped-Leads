@@ -778,6 +778,8 @@ def push_to_sheets(records):
                   if str(r.get("doc_num","")).strip() not in existing_nums]
         print(f"  New to add: {len(new_recs)}")
         if not new_recs: print("  ✅ Sheet up to date"); return
+        # The working Sheet is newest-filed-first; JSON/CSV retain score order.
+        new_recs.sort(key=lambda record: record.get("filed") or "", reverse=True)
         def make_row(r):
             fn,ln=split_name(r.get("owner",""))
             return [fn,ln,
