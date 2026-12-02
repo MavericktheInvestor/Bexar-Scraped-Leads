@@ -767,54 +767,83 @@ async def main():
 
     s_mm,e_mm   = date_range_mm()
     s_iso,e_iso = date_range_iso()
+    import os
+    local_path = os.environ.get("LOCAL_COUNTY_SOURCE")
+    if local_path:
+        if not os.environ.get("LOCAL_SOURCE_END_DATE"):
+            raise ValueError("LOCAL_SOURCE_END_DATE is required for local sources")
+        try:
+            from scraper.local_source_bounds import resolve_local_source_bounds
+        except ModuleNotFoundError:
+            from local_source_bounds import resolve_local_source_bounds
+        try:
+            local_lookback = int(os.environ.get("LOOKBACK_DAYS", "7"))
+        except ValueError:
+            raise ValueError("Invalid local source bounds") from None
+        s_iso,e_iso = resolve_local_source_bounds(os.environ["LOCAL_SOURCE_END_DATE"], local_lookback)
     print(f"\n📅 Window: {s_iso} → {e_iso}")
     print(f"   Target types: {', '.join(DOC_TYPE_MAP.values())}\n")
 
-    proxy_host,proxy_port = find_working_proxy()
-
-
-
-    all_recs=[]
-    proxies_to_try=[]
-    if proxy_host:
-        proxies_to_try.append((proxy_host,proxy_port))
-        proxies_to_try+=[(h,p) for h,p in PROXY_LIST if (h,p)!=(proxy_host,proxy_port)]
+    if local_path:
+        try:
+            from scraper.local_source_handoff import load_local_source
+        except ModuleNotFoundError:
+            from local_source_handoff import load_local_source
+        raw_records = load_local_source(local_path, os.environ.get("LOCAL_SOURCE_SHA256", ""), s_iso, e_iso)
+        resolve_local_source_bounds(e_iso, local_lookback)
+        all_recs = []
+        for raw in raw_records:
+            code, label, is_target = normalise_type(raw["raw_type"])
+            record = blank_rec(code, label)
+            for field in ("doc_num", "filed", "owner", "grantee", "legal", "prop_address", "book", "lot", "block", "raw_type"):
+                record[field] = raw[field]
+            record["source_record_id"] = raw["source_record_id"]
+            record["is_motivated"] = is_target
+            record["clerk_url"] = CLERK_BASE
+            all_recs.append(record)
     else:
-        proxies_to_try=[(None,None)]
+        proxy_host,proxy_port = find_working_proxy()
 
-    # Keep individual searches below the portal's observed 10,000-result ceiling.
-    # Finish every window before exporting any part of the requested lookback.
-    cursor=datetime.strptime(s_iso,"%Y-%m-%d")
-    last_day=datetime.strptime(e_iso,"%Y-%m-%d")
-    while cursor<=last_day:
-        window_end=min(cursor+timedelta(days=6),last_day)
-        window_start_iso=cursor.strftime("%Y-%m-%d")
-        print(f"\n📅 Collecting window: {window_start_iso} → {window_end:%Y-%m-%d}")
-        window_recs=[]
-        last_error=None
-        for ph,pp in proxies_to_try:
-            print(f"\n🏛  Scraping via {'proxy '+ph if ph else 'direct'} …")
-            try:
-                recs=await playwright_scrape(cursor.strftime("%m/%d/%Y"),
-                    window_end.strftime("%m/%d/%Y"),window_start_iso,ph,pp)
-            except Exception as exc:
-                # Failed attempts never return partial records. Restart this
-                # entire window on the next configured route, not the next page.
-                last_error=exc
-                print(f"  ✗ Incomplete window ({type(exc).__name__}); trying next …")
-                continue
-            if recs:
-                window_recs=recs
-                print(f"  ✅ {len(recs)} raw records")
-                break
-            print("  ✗ Trying next …")
-        if not window_recs:
-            if last_error is not None:
-                raise last_error
-            raise RuntimeError(f"No complete scrape for window {window_start_iso}; refusing to export")
-        all_recs.extend(window_recs)
-        cursor=window_end+timedelta(days=1)
+        all_recs=[]
+        proxies_to_try=[]
+        if proxy_host:
+            proxies_to_try.append((proxy_host,proxy_port))
+            proxies_to_try+=[(h,p) for h,p in PROXY_LIST if (h,p)!=(proxy_host,proxy_port)]
+        else:
+            proxies_to_try=[(None,None)]
 
+        # Keep individual searches below the portal's observed 10,000-result ceiling.
+        # Finish every window before exporting any part of the requested lookback.
+        cursor=datetime.strptime(s_iso,"%Y-%m-%d")
+        last_day=datetime.strptime(e_iso,"%Y-%m-%d")
+        while cursor<=last_day:
+            window_end=min(cursor+timedelta(days=6),last_day)
+            window_start_iso=cursor.strftime("%Y-%m-%d")
+            print(f"\n📅 Collecting window: {window_start_iso} → {window_end:%Y-%m-%d}")
+            window_recs=[]
+            last_error=None
+            for ph,pp in proxies_to_try:
+                print(f"\n🏛  Scraping via {'proxy '+ph if ph else 'direct'} …")
+                try:
+                    recs=await playwright_scrape(cursor.strftime("%m/%d/%Y"),
+                        window_end.strftime("%m/%d/%Y"),window_start_iso,ph,pp)
+                except Exception as exc:
+                    # Failed attempts never return partial records. Restart this
+                    # entire window on the next configured route, not the next page.
+                    last_error=exc
+                    print(f"  ✗ Incomplete window ({type(exc).__name__}); trying next …")
+                    continue
+                if recs:
+                    window_recs=recs
+                    print(f"  ✅ {len(recs)} raw records")
+                    break
+                print("  ✗ Trying next …")
+            if not window_recs:
+                if last_error is not None:
+                    raise last_error
+                raise RuntimeError(f"No complete scrape for window {window_start_iso}; refusing to export")
+            all_recs.extend(window_recs)
+            cursor=window_end+timedelta(days=1)
 
     if not all_recs:
         raise RuntimeError("No complete scrape returned records; refusing to export")
