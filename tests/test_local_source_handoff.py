@@ -281,6 +281,16 @@ class WorkflowLocalTests(unittest.TestCase):
         self.assertIn('cron: "0 12 * * *"', text)
 
 
+def readback_fixture(body, blob=False):
+    """Synthetic GitHub JSON; never transport gzip as subprocess stdout."""
+    import base64
+    sha = hashlib.sha1(b'blob ' + str(len(body)).encode('ascii') + b'\0' + body).hexdigest()
+    result = dict(sha=sha, size=len(body))
+    if blob:
+        result.update(encoding='base64', content=base64.encodebytes(body).decode('ascii'))
+    return json.dumps(result).encode()
+
+
 class PublisherTests(unittest.TestCase):
     def test_published_index_end_is_pinned_independently_of_fresh_capture_date(self):
         """NOT LIVE: Nov 25 index captured Dec 2; no browser or remote writes."""
@@ -308,8 +318,9 @@ class PublisherTests(unittest.TestCase):
                 def gh(args, payload=None, allow_missing=False):
                     if '--method' in args and args[args.index('--method') + 1] == 'PUT':
                         uploaded.append(base64.b64decode(payload['content']))
-                    if 'Accept: application/vnd.github.raw+json' in args:
-                        return uploaded[0]
+                    self.assertNotIn('Accept: application/vnd.github.raw+json', args)
+                    if uploaded and '--method' not in args:
+                        return readback_fixture(uploaded[0], '/git/blobs/' in args[-1])
                     return None if allow_missing else b'{}'
                 with patch.object(h, '_utcnow', return_value=now), patch.object(h, '_gh', side_effect=gh) as external:
                     if valid:
@@ -352,8 +363,16 @@ class PublisherTests(unittest.TestCase):
                 if args[args.index('--method') + 1] == 'PUT':
                     uploaded.append(base64.b64decode(payload['content']))
                 return b'{}'
-            if 'Accept: application/vnd.github.raw+json' in args:
-                return uploaded[0]
+            self.assertNotIn('Accept: application/vnd.github.raw+json', args)
+            if uploaded:
+                body = uploaded[-1]
+                sha = hashlib.sha1(b'blob ' + str(len(body)).encode('ascii') + b'\0' + body).hexdigest()
+                if f'repos/{h.REPOSITORY}/git/blobs/{sha}' in args:
+                    return json.dumps(dict(sha=sha, size=len(body), encoding='base64',
+                                           content=base64.encodebytes(body).decode('ascii'))).encode()
+                self.assertEqual(args, ['api', '--hostname', 'github.com',
+                                       f'repos/{h.REPOSITORY}/contents/{h.SOURCE_PATH}?ref=main'])
+                return json.dumps(dict(sha=sha, size=len(body))).encode()
             return b'{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}'
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'complete.json'
@@ -369,16 +388,132 @@ class PublisherTests(unittest.TestCase):
                     'source_mode':'local', 'local_source_sha256':digest, 'lookback_days':'90',
                     'local_source_end_date':'2026-11-24'}})
                 self.assertEqual(calls[2][1]['sha'], 'a' * 40)
-                # A second attempted publication must stop at a failed raw-byte readback.
+                self.assertEqual(len(calls), 6)
+                self.assertIn(f'repos/{h.REPOSITORY}/contents/{h.SOURCE_PATH}?ref=main', calls[3][0])
+                self.assertTrue(calls[4][0][-1].startswith(f'repos/{h.REPOSITORY}/git/blobs/'))
+                # A second attempted publication must stop at a decoded-byte mismatch.
                 calls.clear()
                 def corrupt_readback(args, payload=None, allow_missing=False):
-                    if 'Accept: application/vnd.github.raw+json' in args:
-                        calls.append((args, payload))
-                        return b'wrong remote bytes'
-                    return gh(args, payload, allow_missing)
+                    result = gh(args, payload, allow_missing)
+                    if '/git/blobs/' in args[-1]:
+                        blob = json.loads(result)
+                        body = b'x' * blob['size']
+                        blob['content'] = base64.b64encode(body).decode('ascii')
+                        return json.dumps(blob).encode()
+                    return result
                 with patch.object(h, '_gh', side_effect=corrupt_readback), self.assertRaisesRegex(RuntimeError, 'verification failed'):
                     h.publish_source(path)
                 self.assertFalse(any('--method' in args and args[args.index('--method')+1] == 'POST' for args, _ in calls))
+
+    def assert_readback_failure(self, phase, transform):
+        """Exercise publication with fixture-only subprocess responses."""
+        import base64
+        from datetime import timedelta
+        from unittest.mock import patch
+        from scraper import local_source_handoff as h
+        data = manifest()
+        data.update(start_date='2026-08-26', source_total=0, records=[], windows=[])
+        cursor = datetime(2026, 8, 26).date()
+        while cursor <= NOW.date():
+            last = min(cursor + timedelta(days=6), NOW.date())
+            data['windows'].append(dict(start_date=cursor.isoformat(), end_date=last.isoformat(),
+                                       source_total=0, pages=1, source_complete=True))
+            cursor = last + timedelta(days=1)
+        calls, uploaded = [], []
+        def gh(args, payload=None, allow_missing=False):
+            calls.append(args)
+            self.assertNotIn('Accept: application/vnd.github.raw+json', args)
+            if args[0] == 'auth':
+                return b''
+            if allow_missing:
+                return None
+            if '--method' in args:
+                self.assertEqual(args[args.index('--method') + 1], 'PUT', 'Invalid readback reached dispatch')
+                uploaded.append(base64.b64decode(payload['content']))
+                if phase == 'put':
+                    return transform(b'{}')
+                return b'{}'
+            blob = '/git/blobs/' in args[-1]
+            response = readback_fixture(uploaded[0], blob)
+            return transform(response) if phase == ('blob' if blob else 'metadata') else response
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'NOTLIVE.json'
+            path.write_text(json.dumps(data))
+            with patch.object(h, '_utcnow', return_value=NOW), patch.object(h, '_gh', side_effect=gh):
+                with self.assertRaises(RuntimeError):
+                    h.publish_source(path)
+        methods = [args[args.index('--method') + 1] for args in calls if '--method' in args]
+        self.assertEqual(methods, ['PUT'])
+        if phase in ('metadata', 'put'):
+            self.assertFalse(any('/git/blobs/' in args[-1] for args in calls))
+
+    def test_publisher_invalid_metadata_or_blob_json_never_dispatches(self):
+        for phase in ('metadata', 'blob'):
+            for response in (None, b'', b'not JSON', b'\xff', b'null', b'[]', b'{}',
+                             b'{"sha":"a","sha":"b"}', b'{"size":NaN}', b'[' * 1100):
+                with self.subTest(phase=phase, response=response[:30] if response else response):
+                    self.assert_readback_failure(phase, lambda _, response=response: response)
+
+    def test_publisher_invalid_metadata_fields_never_dispatches(self):
+        from scraper import local_source_handoff as h
+        bad_fields = [('sha', value) for value in (None, 123, 'a' * 39, 'A' * 40,
+                      'ａ' * 40, '../elsewhere', 'https://example.invalid/blob', 'a' * 40 + '\n')]
+        bad_fields += [('size', value) for value in (None, True, '1', 1.0, -1, 0, 1, h.MAX_COMPRESSED + 1)]
+        for key, value in bad_fields:
+            with self.subTest(key=key, value=value):
+                self.assert_readback_failure('metadata', lambda raw, key=key, value=value:
+                    json.dumps(dict(json.loads(raw), **{key: value})).encode())
+        for key in ('sha', 'size'):
+            def missing(raw, key=key):
+                obj = json.loads(raw)
+                del obj[key]
+                return json.dumps(obj).encode()
+            with self.subTest(missing=key):
+                self.assert_readback_failure('metadata', missing)
+
+    def test_publisher_invalid_blob_fields_or_base64_never_dispatches(self):
+        import base64
+        from scraper import local_source_handoff as h
+        cases = [('sha', 'b' * 40), ('size', True), ('size', '1'), ('size', 1),
+                 ('size', h.MAX_COMPRESSED + 1), ('encoding', None), ('encoding', 'utf-8'),
+                 ('encoding', 'BASE64'), ('content', None), ('content', 123)]
+        for key, value in cases:
+            with self.subTest(key=key, value=value):
+                self.assert_readback_failure('blob', lambda raw, key=key, value=value:
+                    json.dumps(dict(json.loads(raw), **{key: value})).encode())
+        for key in ('sha', 'size', 'encoding', 'content'):
+            def missing(raw, key=key):
+                obj = json.loads(raw)
+                del obj[key]
+                return json.dumps(obj).encode()
+            with self.subTest(missing=key):
+                self.assert_readback_failure('blob', missing)
+        transforms = {
+            'invalid character': lambda content: '!' + content[1:],
+            'space': lambda content: ' ' + content[1:],
+            'tab': lambda content: '\t' + content[1:],
+            'CR': lambda content: '\r' + content[1:],
+            'non ASCII': lambda content: 'é' + content[1:],
+            'truncated': lambda content: content[:-1],
+            'excess padding': lambda content: content + '====',
+            'excess wrapping': lambda content: '\n' * (2 * len(content) + 1),
+            'oversize encoded': lambda content: content * 3,
+            'hash mismatch': lambda content: base64.b64encode(b'x' * len(base64.b64decode(content))).decode('ascii'),
+        }
+        for name, transform in transforms.items():
+            def corrupt(raw, transform=transform):
+                obj = json.loads(raw)
+                obj['content'] = transform(obj['content'].replace('\n', ''))
+                return json.dumps(obj).encode()
+            with self.subTest(case=name):
+                self.assert_readback_failure('blob', corrupt)
+
+    def test_put_or_json_transport_failures_never_dispatch(self):
+        def fail(_):
+            raise RuntimeError('GitHub CLI request failed; no dispatch performed')
+        for phase in ('put', 'metadata', 'blob'):
+            with self.subTest(phase=phase):
+                self.assert_readback_failure(phase, fail)
 
     def test_publisher_strict_decode_and_full_validation_precede_any_external_call(self):
         """NOT LIVE: malformed JSON and late invalid rows cannot reach publication."""
@@ -496,10 +631,11 @@ class PublisherTests(unittest.TestCase):
                         current[0] = after
                     if '--method' in args and args[args.index('--method') + 1] == 'PUT':
                         uploaded.append(base64.b64decode(payload['content']))
-                    if 'Accept: application/vnd.github.raw+json' in args:
+                    self.assertNotIn('Accept: application/vnd.github.raw+json', args)
+                    if uploaded and '--method' not in args:
                         if phase == 'readback':
                             current[0] = after
-                        return uploaded[0]
+                        return readback_fixture(uploaded[0], '/git/blobs/' in args[-1])
                     return None if allow_missing else b'{}'
                 with patch.object(h, '_utcnow', side_effect=lambda: current[0]), \
                         patch.object(h, '_decode_source', side_effect=advancing_decode), \
