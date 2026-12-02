@@ -7,6 +7,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class PagesWorkflowTests(unittest.TestCase):
+    def test_build_has_full_history_for_actual_repository_regressions(self):
+        workflow = yaml.load((ROOT / '.github/workflows/pages.yml').read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
+        checkout = next(step for step in workflow['jobs']['build']['steps']
+                        if step.get('uses', '').startswith('actions/checkout@'))
+        self.assertEqual('0', checkout['with'].get('fetch-depth'),
+                         'Full discovery includes real-history tests; a shallow Pages checkout cannot run them')
+
     def test_successful_scrape_has_explicit_dashboard_deployment(self):
         path = ROOT / '.github/workflows/pages.yml'
         self.assertTrue(path.exists(), 'No Pages deployment workflow: scraper updates never reach the website')
