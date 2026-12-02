@@ -5,6 +5,22 @@ on:
     - cron: "0 12 * * *"
   workflow_dispatch:
     inputs:
+      source_mode:
+        description: 'Collection source (local requires a complete pinned manifest)'
+        type: choice
+        options:
+          - county
+          - local
+        default: 'county'
+        required: true
+      local_source_sha256:
+        description: 'SHA256 of data/local_county_source.json.gz (required for local)'
+        type: string
+        required: false
+      local_source_end_date:
+        description: 'Available published-index end date YYYY-MM-DD (REQUIRED for local; ignored for county)'
+        type: string
+        required: false
       lookback_days:
         description: 'How many days back to scrape (default 7)'
         required: false
@@ -39,6 +55,7 @@ jobs:
                       google-auth google-auth-httplib2 google-api-python-client
 
       - name: Install Playwright Chromium
+        if: github.event.inputs.source_mode != 'local'
         run: python -m playwright install --with-deps chromium
 
       - name: Create output directories
@@ -49,6 +66,9 @@ jobs:
         env:
           PYTHONUNBUFFERED: "1"
           LOOKBACK_DAYS: ${{ github.event.inputs.lookback_days || '90' }}
+          LOCAL_COUNTY_SOURCE: ${{ github.event.inputs.source_mode == 'local' && 'data/local_county_source.json.gz' || '' }}
+          LOCAL_SOURCE_SHA256: ${{ github.event.inputs.local_source_sha256 || '' }}
+          LOCAL_SOURCE_END_DATE: ${{ github.event.inputs.source_mode == 'local' && github.event.inputs.local_source_end_date || '' }}
           PROXY_USER: ${{ secrets.PROXY_USER }}
           PROXY_PASS: ${{ secrets.PROXY_PASS }}
           GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
