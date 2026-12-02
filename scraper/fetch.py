@@ -541,36 +541,104 @@ class ParcelLookup:
     ENDPOINT = "https://maps.bcad.org/arcgis/rest/services/PAMapSearch/MapServer/9/query"
     FIELDS = "pacs_prop_id,prop_val_yr,owner_name,situs,addr_line1,addr_line2,addr_line3,addr_city,addr_state,addr_zip"
     PAGE_SIZE = 500
+    BATCH_SIZE = 50
+    QUERY_BYTES = 1900
+    BUDGET_SECONDS = 2400
+
+    def _remaining(self):
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("BCAD optional lookup budget exhausted")
+        return remaining
+
+    def _sleep(self, seconds):
+        time.sleep(min(seconds, self._remaining()))
+        self._remaining()
+
+    def _progress(self):
+        print(f"  BCAD names={self._name_count} batches={self._batch_count} "
+              f"completed={self._completed} elapsed={time.monotonic() - self._started:.1f}s "
+              f"status={self.status}")
+
+    @staticmethod
+    def _where(names):
+        values = ",".join("'" + n.replace("'", "''") + "'" for n in names)
+        return f"UPPER(owner_name) IN ({values})"
+
+    def _page_params(self, where, offset):
+        return {"where": where, "outFields": self.FIELDS, "returnGeometry": "false",
+                "orderByFields": "pacs_prop_id,prop_val_yr,owner_name",
+                "resultOffset": offset, "resultRecordCount": self.PAGE_SIZE}
+
+    def _batches(self, names):
+        from urllib.parse import urlencode
+        batches, batch = [], []
+        for name in names:
+            self._remaining()
+            candidate = batch + [name]
+            where = self._where(candidate)
+            forms = (self._page_params(where, 50000),
+                     {"where": where, "returnCountOnly": "true"})
+            fits = len(candidate) <= self.BATCH_SIZE and all(
+                len(urlencode({"f": "json", **p}).encode("ascii")) <= self.QUERY_BYTES
+                for p in forms)
+            if not fits:
+                if not batch:
+                    raise RuntimeError("BCAD exact name exceeds query byte limit")
+                batches.append(batch)
+                batch = [name]
+                where = self._where(batch)
+                if any(len(urlencode({"f": "json", **p}).encode("ascii")) > self.QUERY_BYTES
+                       for p in (self._page_params(where, 50000),
+                                 {"where": where, "returnCountOnly": "true"})):
+                    raise RuntimeError("BCAD exact name exceeds query byte limit")
+            else:
+                batch = candidate
+        if batch:
+            batches.append(batch)
+        return batches
 
     def __init__(self, owners=(), session=None):
         self.idx = {}
         self.status = "not_requested"
+        self._started = time.monotonic()
+        self._deadline = self._started + self.BUDGET_SECONDS
+        self._batch_count = self._completed = 0
         names = sorted({k for owner in owners for k in self._v(owner or "") if len(k) <= 160})
+        self._name_count = len(names)
         if not names:
             return
         self.sess = session or requests.Session()
         try:
+            self.status = "loading"
             self._load(names)
+            self._remaining()
             self.status = "complete"
-            print(f"  ✅ BCAD official API: {len(self.idx):,} full-name keys checked")
-        except Exception as exc:
-            # Enrichment is optional, but never expose partially fetched matches.
-            # Exception text can contain a URL with owner names: log type only.
+        except Exception:
+            # Optional enrichment never exposes partial matches or exception URLs.
             self.idx.clear()
             self.status = "unavailable"
-            print(f"  ⚠  BCAD enrichment unavailable ({type(exc).__name__}); no partial matches used")
+        self._progress()
 
     def _query(self, params):
         payload = None
         try:
             for attempt in range(3):
-                response = self.sess.get(self.ENDPOINT, params={"f": "json", **params}, timeout=45)
+                remaining = self._remaining()
+                # Cooperative elapsed budget: requests' timeout bounds inactivity,
+                # not an adversarial drip-fed response's total wall time.
+                response = self.sess.get(self.ENDPOINT, params={"f": "json", **params},
+                                         timeout=min(45, remaining))
+                self._remaining()
                 if (response.status_code == 429 or 500 <= response.status_code < 600) and attempt < 2:
-                    time.sleep(2 ** attempt)
+                    self._sleep(2 ** attempt)
                     continue
                 response.raise_for_status()
                 payload = response.json()
+                self._remaining()
                 break
+        except TimeoutError:
+            raise
         except Exception:
             raise RuntimeError("BCAD request failed") from None
         if not isinstance(payload, dict) or "error" in payload:
@@ -584,23 +652,24 @@ class ParcelLookup:
         return count
 
     def _load(self, names):
-        # Small exact-name batches avoid a county-wide export and long URLs.
-        for start in range(0, len(names), 10):
-            values = ",".join("'" + n.replace("'", "''") + "'" for n in names[start:start + 10])
-            where = f"UPPER(owner_name) IN ({values})"
+        # Retain every sorted exact-name variant, bounded by encoded GET bytes.
+        batches = self._batches(names)
+        self._batch_count = len(batches)
+        self._remaining()
+        self._progress()
+        for batch in batches:
+            self._remaining()
+            where = self._where(batch)
             expected = self._count(where)
             rows = []
             seen = set()
             while len(rows) < expected:
-                payload = self._query({
-                    "where": where, "outFields": self.FIELDS, "returnGeometry": "false",
-                    "orderByFields": "pacs_prop_id,prop_val_yr,owner_name",
-                    "resultOffset": len(rows), "resultRecordCount": self.PAGE_SIZE,
-                })
+                payload = self._query(self._page_params(where, len(rows)))
                 features = payload.get("features")
                 if not isinstance(features, list) or not features:
                     raise RuntimeError("BCAD pagination ended before the advertised count")
                 for feature in features:
+                    self._remaining()
                     row = feature.get("attributes") if isinstance(feature, dict) else None
                     if not isinstance(row, dict):
                         raise RuntimeError("BCAD returned a malformed feature")
@@ -615,12 +684,17 @@ class ParcelLookup:
                 if len(rows) > expected:
                     raise RuntimeError("BCAD exceeded the advertised count")
                 if len(rows) < expected:
-                    time.sleep(0.2)
+                    self._sleep(0.2)
             if self._count(where) != expected:
                 raise RuntimeError("BCAD count changed during pagination")
             for row in rows:
+                self._remaining()
                 self._add(row)
-            time.sleep(0.2)
+            self._remaining()
+            self._completed += 1
+            if self._completed % 25 == 0:
+                self._progress()
+            self._sleep(0.2)
     def _add(self,row):
         owner=(row.get("owner_name") or row.get("owner") or "").upper().strip()
         if not owner: return
