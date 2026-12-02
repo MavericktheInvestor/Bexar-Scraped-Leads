@@ -177,6 +177,7 @@ class MainHarness:
         self.exports = []
         self.calls = []
         destination = MagicMock()
+        destination.__truediv__.return_value.exists.return_value = False
         destination.__truediv__.return_value.write_text.side_effect = self.writes.append
 
         async def scraper(*args):
@@ -188,7 +189,8 @@ class MainHarness:
             return result or []
 
         self.namespace = {
-            "datetime": types.SimpleNamespace(utcnow=lambda: datetime(2026, 1, 7), strptime=datetime.strptime),
+            "datetime": types.SimpleNamespace(utcnow=lambda: datetime(2026, 1, 7),
+                                               strptime=datetime.strptime, fromisoformat=datetime.fromisoformat),
             "timedelta": timedelta,
             "re": re, "json": json, "safe": lambda v: str(v).strip() if v else "",
             "date_range_mm": lambda: ("01/01/2026", "01/07/2026"),
@@ -203,6 +205,12 @@ class MainHarness:
             "export_csv": lambda *args: self.exports.append("csv"),
             "push_to_sheets": lambda *args: self.exports.append("sheets"),
         }
+
+        # New pure merge helper is part of real main, not an external service.
+        tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
+        nodes: list[ast.stmt] = [n for n in tree.body if isinstance(n, ast.FunctionDef) and
+                                 n.name in {"merge_owner_records", "parse_amt"}]
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SOURCE), "exec"), self.namespace)
 
     def run(self):
         with redirect_stdout(io.StringIO()):

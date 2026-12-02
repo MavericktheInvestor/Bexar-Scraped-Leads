@@ -11,7 +11,7 @@ them with BCAD parcel/address data.
 ```
 .github/
   workflows/
-    scrape.yml          ← GitHub Actions (daily 7 AM UTC + manual)
+    main.yml            ← GitHub Actions (existing 12:00 UTC schedule + manual)
 scraper/
   fetch.py              ← Main scraper (Playwright + requests)
   requirements.txt      ← Python dependencies
@@ -29,16 +29,22 @@ data/
 
 | Code | Label |
 |------|-------|
-| LP | Lis Pendens |
+| AFFH | Affidavit of Heirship |
+| SUBTRST | Substitute Trustee |
 | NOFC | Notice of Foreclosure |
 | TAXDEED | Tax Deed |
-| JUD / CCJ / DRJUD | Judgment |
-| LNCORPTX / LNIRS / LNFED | Tax / Federal Lien |
-| LN / LNMECH / LNHOA | Lien |
-| MEDLN | Medicaid Lien |
+| LNCORPTX | Corp Tax Lien |
+| LNIRS | IRS Lien |
+| LNFED | Federal Lien |
 | PRO | Probate |
-| NOC | Notice of Commencement |
-| RELLP | Release Lis Pendens |
+| LP | Lis Pendens |
+
+These are the user-approved focus types. LP is not collapsed into NOFC, and
+the three tax-lien codes remain distinct. Historical records are preserved;
+nonfocus legacy categories remain explicitly distinguishable on the dashboard.
+Generic AFFIDAVIT/APPOINTMENT labels require subtype review, not automatic
+heirship/substitute-trustee classification. Releases are not active liens.
+See [the approved focus specification](docs/scraper-focus-spec.md).
 
 ---
 
@@ -47,15 +53,19 @@ data/
 | Component | Points |
 |-----------|--------|
 | Base score | 30 |
-| Per distress flag | +10 |
+| Per distinct supported flag | +10 |
 | LP + Foreclosure combo | +20 |
 | Amount > $100k | +15 |
 | Amount > $50k | +10 |
 | Filed within 7 days | +5 |
 | Has property address | +5 |
 
-**Flags:** Lis pendens · Pre-foreclosure · Judgment lien · Tax lien ·
-Mechanic lien · Probate / estate · LLC / corp owner · New this week
+**Flags:** Lis pendens · Pre-foreclosure · Tax lien · Probate / estate ·
+Affidavit of heirship · Substitute trustee · Tax deed · LLC / corp owner ·
+New this week. Amount tiers do not stack. The separately specified recency
+bonus is in addition to the New this week flag increment. LP + NOFC is scored
+once after owner merging, not repeatedly according to input order. Missing
+amounts or unusable addresses do not earn those bonuses.
 
 ---
 
@@ -72,8 +82,11 @@ Mechanic lien · Probate / estate · LLC / corp owner · New this week
 ### 4. Run manually
 - Actions → "Scrape Bexar County Leads" → Run workflow
 
-The scraper runs daily at 07:00 UTC and pushes updated JSON/CSV, then
-deploys the dashboard to GitHub Pages automatically.
+The existing hosted schedule is 12:00 UTC. It is not changed by this focus
+update. Successful processing pushes JSON/CSV and triggers dashboard
+publication; county access denial, unresolved archive conflicts, or other
+validation failures still block acceptance. A configured schedule is not proof
+of successful unattended collection.
 
 ---
 
@@ -132,7 +145,9 @@ Use `data/leads.csv` — columns match GoHighLevel contact import format:
   a successful live county collection. Failed collection preserves accepted
   dashboard data and does not request parcel enrichment.
 - All records are stored as JSON; no database required.
-- Bad/malformed records are skipped silently (never crash).
+- Nonfocus types are excluded from focused exports, while ambiguous type labels
+  retain their raw evidence for review. Invalid/incomplete source identities,
+  counts, coverage, or capture freshness fail closed rather than being skipped.
 - Retry logic: 3 attempts per document type with 3-second backoff.
 
 ## Local public-browser collection → GitHub processing
@@ -174,7 +189,7 @@ schedule is 12:00 UTC); local processing must be explicitly dispatched.
    of assuming the current calendar date:
 
    ```bash
-   python -m scraper.local_edge_collector --latest-published --lookback-days 90 --activate-window --checkpoint-dir "C:/path/working-windows" --output "C:/path/complete-source.json"
+   python -m scraper.local_edge_collector --latest-published --lookback-days 7 --activate-window --checkpoint-dir "C:/path/working-windows" --output "C:/path/complete-source.json"
    ```
 
    Explicit `--start-date` and `--end-date` remain available together; do not
@@ -194,7 +209,7 @@ schedule is 12:00 UTC); local processing must be explicitly dispatched.
    `data/local_county_source.json.gz` on `main` in the allowlisted repository
    `MavericktheInvestor/Bexar-Scraped-Leads`, reads those bytes back and verifies
    SHA256, then dispatches `main.yml` with `source_mode=local`,
-   `local_source_sha256=<verified digest>`, `lookback_days=90`, and
+   `local_source_sha256=<verified digest>`, `lookback_days=<validated manifest lookback>`, and
    `local_source_end_date=<the validated manifest end date>`.
    An existing-file SHA is included in the atomic Contents API update; conflicts
    fail rather than overwrite silently. Run this only when publishing is authorized.
@@ -204,8 +219,8 @@ schedule is 12:00 UTC); local processing must be explicitly dispatched.
    UTC midnight does not silently change the explicitly pinned date range;
    capture freshness is still rechecked at processing time.
 
-Manual Actions dispatch is also supported: select `source_mode=local`, set
-`lookback_days=90` explicitly (the existing manual default remains 7), and supply
+Manual Actions dispatch is also supported: select `source_mode=local`, use
+the normal `lookback_days=7` default (or an explicit backfill up to 90), and supply
 SHA256 of the exact committed gzip file plus `local_source_end_date` matching
 the manifest. The end-date pin is required for local mode; missing or invalid
 pins fail before source loading, enrichment, or exports. Local lookback must be
