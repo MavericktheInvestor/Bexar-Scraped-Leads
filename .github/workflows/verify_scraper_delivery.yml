@@ -1,0 +1,58 @@
+name: Verify accepted scraper delivery
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Read-only audit or explicitly authorized top-85 whole-row reorder
+        required: true
+        type: choice
+        default: audit
+        options:
+          - audit
+          - sort_latest_block
+      source_commit:
+        description: Exact reviewed 40-character commit containing accepted records.json
+        required: true
+        type: string
+      records_sha256:
+        description: SHA256 of exact accepted records.json git blob bytes
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-scraper-delivery-master-sheet
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Exercise offline verifier tests
+        run: python -m unittest discover -s tests -p test_verify_scraper_delivery.py -v
+      - name: Install Sheets client
+        run: python -m pip install google-auth google-api-python-client
+      - name: Verify pinned delivery (manual mode only)
+        env:
+          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
+          DELIVERY_MODE: ${{ inputs.mode }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          RECORDS_SHA256: ${{ inputs.records_sha256 }}
+        run: >-
+          python scraper/verify_scraper_delivery.py
+          --mode "$DELIVERY_MODE"
+          --source-commit "$SOURCE_COMMIT"
+          --records-sha256 "$RECORDS_SHA256"

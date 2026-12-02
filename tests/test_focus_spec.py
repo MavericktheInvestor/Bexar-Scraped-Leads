@@ -259,6 +259,36 @@ class FocusSpecTests(unittest.TestCase):
         self.assertEqual(rows[1][11], 'LP | NOFC')
         self.assertEqual(rows[1][13], '0001 | 0002')
 
+    def test_sheet_inserts_new_leads_newest_filed_first_without_mutating_scored_input(self):
+        records = [dict(doc_num='20260000001', owner='OLDER, ONE', filed='2026-11-18', score=90),
+                   dict(doc_num='20260000002', owner='NEWER, TWO', filed='2026-11-25', score=40)]
+        original = json.loads(json.dumps(records))
+        service = MagicMock()
+        values = service.spreadsheets.return_value.values.return_value
+        values.get.return_value.execute.return_value = {'values': [['Header']]}
+        sa: Any = types.ModuleType('google.oauth2.service_account')
+        sa.Credentials = MagicMock()
+        discovery: Any = types.ModuleType('googleapiclient.discovery')
+        discovery.build = MagicMock(return_value=service)
+        modules = {'google': types.ModuleType('google'), 'google.oauth2': types.ModuleType('google.oauth2'),
+                   'google.oauth2.service_account': sa, 'googleapiclient': types.ModuleType('googleapiclient'),
+                   'googleapiclient.discovery': discovery}
+        self.api.update(os=os, json=json, SHEET_ID='offline-test-only', SHEET_NAME='Sheet1', SHEET_HEADERS=[])
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, {'GOOGLE_CREDENTIALS': '{}'}, clear=True), \
+                redirect_stdout(io.StringIO()):
+            self.api['push_to_sheets'](records)
+        inserted = values.update.call_args.kwargs['body']['values']
+        self.assertEqual(['2026-11-25', '2026-11-18'], [row[12] for row in inserted])
+        self.assertEqual(records, original)
+        values.update.reset_mock()
+        service.spreadsheets.return_value.batchUpdate.reset_mock()
+        values.get.return_value.execute.return_value = {'values': [['Header']] + inserted}
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, {'GOOGLE_CREDENTIALS': '{}'}, clear=True), \
+                redirect_stdout(io.StringIO()):
+            self.api['push_to_sheets'](records)
+        values.update.assert_not_called()
+        service.spreadsheets.return_value.batchUpdate.assert_not_called()
+
     def test_invalid_iso_suffix_cannot_manufacture_recency_or_hide_valid_latest_date(self):
         for filed in ['2026-01-01 garbage', '2026-01-01T99:00:00', '2026-01-01Tnot-a-date']:
             with self.subTest(filed=filed):
