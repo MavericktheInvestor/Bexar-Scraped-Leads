@@ -342,7 +342,7 @@ class SearchTransitionTests(unittest.TestCase):
     browser = LoadingReadinessTests.browser
     document = LoadingReadinessTests.document
 
-    def search_browser(self, states, texts=(), header=True):
+    def search_browser(self, states, texts=(), header=True, initial_state='quick'):
         from types import SimpleNamespace
         from unittest.mock import Mock
         browser = native.EdgeCountyBrowser.__new__(native.EdgeCountyBrowser)
@@ -351,7 +351,7 @@ class SearchTransitionTests(unittest.TestCase):
         browser.types = SimpleNamespace(IUIAutomationInvokePattern=object(), IUIAutomationValuePattern=object())
         root, search = object(), object()
         ready = self.document('1-50 of 798 results for NOT LIVE')
-        state = {'submitted': False, 'current': 'quick', 'reads': 0}
+        state = {'submitted': False, 'current': initial_state, 'reads': 0}
         remaining = iter(states)
         values = {'Search Term': '', 'Starting Recorded Date': '', 'Ending Recorded Date': ''}
         def location():
@@ -362,6 +362,7 @@ class SearchTransitionTests(unittest.TestCase):
             if isinstance(current, Exception):
                 raise current
             url = ('https://bexar.tx.publicsearch.us/' if current == 'quick' else
+                   'https://bexar.tx.publicsearch.us' if current == 'quick_no_slash' else
                    'https://bexar.tx.publicsearch.us/results' if current in ('pending', 'ready') else current)
             return root, url
         invoke = Mock(side_effect=lambda: state.update(submitted=True))
@@ -369,7 +370,7 @@ class SearchTransitionTests(unittest.TestCase):
         button.GetCurrentPattern.return_value.QueryInterface.return_value.Invoke = invoke
         def find(parent, name, role):
             if name == browser.SEARCH_TITLE:
-                return search if state['current'] == 'quick' else None
+                return search if state['current'] in ('quick', 'quick_no_slash') else None
             if name == browser.RESULTS_TITLE:
                 return ready if state['current'] == 'ready' else None
             if name == 'Sign In':
@@ -397,6 +398,46 @@ class SearchTransitionTests(unittest.TestCase):
         invoke.assert_called_once_with()
         self.assertGreaterEqual(state['reads'], 5)
 
+    def test_search_accepts_live_no_slash_root_with_one_invoke(self):
+        """NOT LIVE: reproduce the exact root URL reported by the live Edge probe."""
+        from unittest.mock import patch
+        browser, invoke, state = self.search_browser(
+            ['quick_no_slash', 'pending', 'pending', 'ready', 'ready'], initial_state='quick_no_slash')
+        with patch.object(native.time, 'sleep'):
+            browser.search('2026-11-25', '2026-11-25')
+        invoke.assert_called_once_with()
+        self.assertEqual(state['current'], 'ready')
+        self.assertEqual(state['reads'], 5)
+
+    def test_search_root_alias_changes_before_results_ready_keep_one_invoke(self):
+        from unittest.mock import patch
+        for initial, alias in (('quick', 'quick_no_slash'), ('quick_no_slash', 'quick')):
+            with self.subTest(initial=initial):
+                browser, invoke, state = self.search_browser(
+                    [alias, initial, alias, 'pending', 'pending', 'ready', 'ready'], initial_state=initial)
+                with patch.object(native.time, 'sleep') as sleep:
+                    browser.search('2026-11-25', '2026-11-25')
+                invoke.assert_called_once_with()
+                self.assertEqual(state['current'], 'ready')
+                self.assertEqual(state['reads'], 7)
+                self.assertEqual(sleep.call_count, 4)
+
+    def test_search_root_allowlist_rejects_nonliteral_variants_before_invoke(self):
+        from unittest.mock import patch
+        for url in ('https://bexar.tx.publicsearch.us?', 'https://bexar.tx.publicsearch.us/?q=1',
+                    'https://bexar.tx.publicsearch.us#', 'https://bexar.tx.publicsearch.us/#fragment',
+                    'https://bexar.tx.publicsearch.us:443/', 'https://bexar.tx.publicsearch.us:444/',
+                    'http://bexar.tx.publicsearch.us/', 'https://other.example/',
+                    'https://bexar.tx.publicsearch.us/login', 'https://bexar.tx.publicsearch.us//'):
+            with self.subTest(url=url):
+                browser, invoke, state = self.search_browser([])
+                with patch.object(browser, '_root', return_value=(object(), url)), \
+                        patch.object(native.time, 'sleep') as sleep:
+                    with self.assertRaisesRegex(native.BrowserStateError, 'normal county Quick Search location'):
+                        browser.search('2026-11-25', '2026-11-25')
+                sleep.assert_not_called()
+                invoke.assert_not_called()
+
     def test_search_quick_transition_has_bounded_timeout(self):
         from unittest.mock import patch
         browser, invoke, state = self.search_browser(['quick'])
@@ -415,7 +456,12 @@ class SearchTransitionTests(unittest.TestCase):
                  (native.BrowserStateError('The selected Edge window is unavailable'), (), True),
                  ('quick', ('Performing security verification',), True),
                  ('quick', ('Login required',), True),
-                 ('quick', ('Access denied',), True), ('quick', (), False)]
+                 ('quick', ('Access denied',), True), ('quick', (), False),
+                 ('quick_no_slash', ('Performing security verification',), True),
+                 ('quick_no_slash', ('Login required',), True),
+                 ('quick_no_slash', ('Access denied',), True), ('quick_no_slash', (), False),
+                 ('https://bexar.tx.publicsearch.us#fragment', (), True),
+                 ('https://bexar.tx.publicsearch.us:443/', (), True)]
         for location, texts, header in cases:
             with self.subTest(location=location, texts=texts, header=header):
                 browser, invoke, state = self.search_browser([location], texts, header)

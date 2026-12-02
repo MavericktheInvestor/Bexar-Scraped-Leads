@@ -120,6 +120,7 @@ class EdgeCountyBrowser:
     GROUP, DATAITEM, DOCUMENT = 50026, 50029, 50030
     RESULTS_TITLE = 'Search Results - Bexar County, Texas County Clerk'
     SEARCH_TITLE = 'Official Record Search - Quick Search - Bexar County, Texas County Clerk'
+    SEARCH_LOCATIONS = ('https://bexar.tx.publicsearch.us', 'https://bexar.tx.publicsearch.us/')
 
     def __init__(self, window_handle: int):
         if sys.platform != 'win32' or window_handle <= 0:
@@ -225,7 +226,7 @@ class EdgeCountyBrowser:
         # Wait for a semantic read-back; never type again or submit stale dates.
         doc = self._wait_search_values(expected)
         root, search_location = self._root()
-        if search_location != 'https://bexar.tx.publicsearch.us/':
+        if search_location not in self.SEARCH_LOCATIONS:
             raise BrowserStateError('Expected the normal county Quick Search location')
         doc = self._find(root, self.SEARCH_TITLE, self.DOCUMENT)
         if not doc:
@@ -303,9 +304,9 @@ class EdgeCountyBrowser:
                 location = self._root()
                 if search_location is not None:
                     root, url = location
-                    if url == search_location:
+                    if search_location in self.SEARCH_LOCATIONS and url in self.SEARCH_LOCATIONS:
                         # Only Search may still expose its previously validated
-                        # Quick Search URL. Poll reads, not a second Invoke.
+                        # Quick Search root alias. Poll reads, not a second Invoke.
                         _check_public_access(element.CurrentName for element in self._all(root, self.TEXT))
                         doc = self._find(root, self.SEARCH_TITLE, self.DOCUMENT)
                         if doc:
