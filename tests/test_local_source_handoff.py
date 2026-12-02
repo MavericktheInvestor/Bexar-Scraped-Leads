@@ -291,7 +291,55 @@ def readback_fixture(body, blob=False):
     return json.dumps(result).encode()
 
 
+def synthetic_published_manifest(lookback_days) -> dict:
+    """NOT LIVE: empty complete windows, pinned to the synthetic validation clock."""
+    from datetime import timedelta
+    end = NOW.date()
+    start = end - timedelta(days=lookback_days)
+    data = manifest()
+    data.update(start_date=start.isoformat(), end_date=end.isoformat(),
+                source_total=0, records=[], windows=[])
+    cursor = start
+    while cursor <= end:
+        last = min(cursor + timedelta(days=6), end)
+        data['windows'].append(dict(start_date=cursor.isoformat(), end_date=last.isoformat(),
+                                   source_total=0, pages=1, source_complete=True))
+        cursor = last + timedelta(days=1)
+    return data
+
+
 class PublisherTests(unittest.TestCase):
+    def test_manifest_lookback_drives_bounds_and_dispatch_for_seven_and_ninety_days(self):
+        """NOT LIVE: all GitHub boundaries use synthetic JSON/base64 responses."""
+        import base64
+        from unittest.mock import patch
+        from scraper import local_source_handoff as h, local_source_bounds as bounds
+        for lookback in (7, 90):
+            with self.subTest(lookback=lookback), tempfile.TemporaryDirectory() as tmp:
+                data = synthetic_published_manifest(lookback)
+                path = Path(tmp) / 'NOTLIVE.json'
+                raw = json.dumps(data).encode('utf-8')
+                path.write_bytes(raw)
+                uploaded = []
+                def gh(args, payload=None, allow_missing=False):
+                    if '--method' in args and args[args.index('--method') + 1] == 'PUT':
+                        uploaded.append(base64.b64decode(payload['content']))
+                    if uploaded and '--method' not in args:
+                        return readback_fixture(uploaded[0], '/git/blobs/' in args[-1])
+                    return None if allow_missing else b'{}'
+                with patch.object(h, '_utcnow', return_value=NOW), \
+                        patch.object(h, '_gh', side_effect=gh) as external, \
+                        patch.object(bounds, 'resolve_local_source_bounds', wraps=bounds.resolve_local_source_bounds) as resolve:
+                    digest = h.publish_source(path)
+                self.assertEqual(gzip.decompress(uploaded[0]), raw)
+                self.assertEqual(digest, hashlib.sha256(uploaded[0]).hexdigest())
+                self.assertEqual(external.call_args.args[1], {'ref': 'main', 'inputs': {
+                    'source_mode': 'local', 'local_source_sha256': digest,
+                    'lookback_days': str(lookback), 'local_source_end_date': data['end_date']}})
+                self.assertEqual(len(resolve.call_args_list), 3)
+                for check in resolve.call_args_list:
+                    self.assertEqual(check.args, (data['end_date'], lookback))
+
     def test_published_index_end_is_pinned_independently_of_fresh_capture_date(self):
         """NOT LIVE: Nov 25 index captured Dec 2; no browser or remote writes."""
         import base64
@@ -658,15 +706,62 @@ class PublisherTests(unittest.TestCase):
             h.publish_source('missing.json', repo='someone/other')
         gh.assert_not_called()
 
-    def test_publisher_invalid_source_does_not_write(self):
+    def test_publisher_invalid_bounds_never_reach_any_gh_call(self):
+        """NOT LIVE: zero-day diagnostics cannot publish; dates are never normalized."""
         from unittest.mock import patch
         from scraper import local_source_handoff as h
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / 'invalid.json'
-            path.write_text(json.dumps(manifest()))
-            with patch.object(h, '_gh') as gh, patch.object(h, '_utcnow', return_value=NOW), self.assertRaises(ValueError):
-                h.publish_source(path)
-            gh.assert_not_called()
+        cases = [synthetic_published_manifest(days) for days in (0, 91, -1)]
+        for field in ('start_date', 'end_date'):
+            for invalid in (None, 20261124, '20261124', '2026-11-31', '2026-11-24\n',
+                            ' 2026-11-24', '２０２６-１１-２４', '2026-11-24T00:00:00Z'):
+                data = synthetic_published_manifest(7)
+                data[field] = invalid
+                cases.append(data)
+            data = synthetic_published_manifest(7)
+            del data[field]
+            cases.append(data)
+        for start, end in (('2026-11-18', '2026-11-25'),  # Future end at NOW.
+                           ('2026-10-16', '2026-10-23')):  # More than 31 days unavailable.
+            data = synthetic_published_manifest(7)
+            data.update(start_date=start, end_date=end)
+            cases.append(data)
+        for index, data in enumerate(cases):
+            with self.subTest(case=index), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'NOTLIVE.json'
+                path.write_text(json.dumps(data), encoding='utf-8')
+                with patch.object(h, '_gh') as gh, patch.object(h, '_utcnow', return_value=NOW):
+                    with self.assertRaises(ValueError):
+                        h.publish_source(path)
+                    gh.assert_not_called()
+
+    def test_seven_day_source_full_validation_precedes_any_gh_call(self):
+        """NOT LIVE: synthetic rows must pass unchanged schema and literal checks."""
+        from unittest.mock import patch
+        from scraper import local_source_handoff as h
+        data = synthetic_published_manifest(7)
+        data.update(source_total=1, records=manifest()['records'])
+        data['windows'][0]['source_total'] = 1
+        mutations = [lambda m: m.update(source_schema=True),
+                     lambda m: m.update(source_complete=False),
+                     lambda m: m.update(captured_at='2026-11-23T11:59:59Z'),
+                     lambda m: m['windows'].pop(),
+                     lambda m: m['windows'][0].update(source_complete=False),
+                     lambda m: m['windows'][0].update(pages=2),
+                     lambda m: m['records'][0].update(filed='2026-11-25'),
+                     lambda m: m['records'][0].update(doc_num='００００００００１２３'),
+                     lambda m: m['records'][0].update(source_record_id='１２３'),
+                     lambda m: m['records'][0].update(prop_address=None),
+                     lambda m: m['records'][0].update(unexpected='NOT LIVE')]
+        for index, mutate in enumerate(mutations):
+            invalid = copy.deepcopy(data)
+            mutate(invalid)
+            with self.subTest(case=index), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'NOTLIVE.json'
+                path.write_text(json.dumps(invalid), encoding='utf-8')
+                with patch.object(h, '_gh') as gh, patch.object(h, '_utcnow', return_value=NOW):
+                    with self.assertRaises(ValueError):
+                        h.publish_source(path)
+                    gh.assert_not_called()
 
 
 if __name__ == '__main__':

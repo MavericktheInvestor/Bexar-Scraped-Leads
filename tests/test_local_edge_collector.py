@@ -561,7 +561,8 @@ class PublishedCLITests(unittest.TestCase):
             @classmethod
             def now(cls, tz=None):
                 return datetime(2026, 12, 2, 12, tzinfo=timezone.utc)
-        for options, expected_start in (([], '2026-08-27'), (['--lookback-days', '7'], '2026-11-18')):
+        for options, expected_start in (([], '2026-11-18'), (['--lookback-days', '7'], '2026-11-18'),
+                                        (['--lookback-days', '90'], '2026-08-27')):
             with self.subTest(options=options), tempfile.TemporaryDirectory() as tmp:
                 output = Path(tmp) / 'NOTLIVE.json'
                 browser = Mock(hwnd=123)
@@ -586,7 +587,44 @@ class PublishedCLITests(unittest.TestCase):
                 self.assertEqual(data['windows'][-1]['end_date'], '2026-11-25')
                 self.assertEqual(local_source_handoff.load_local_source(output, hashlib.sha256(body).hexdigest(),
                     expected_start, '2026-11-25', now_utc=Clock.now()), [])
-                self.assertEqual(browser.search.call_args_list[-1].args[1], '2026-11-25')
+                from datetime import timedelta
+                from unittest.mock import call
+                cursor, end = datetime.fromisoformat(expected_start).date(), datetime(2026, 11, 25).date()
+                expected_searches = []
+                while cursor <= end:
+                    last = min(cursor + timedelta(days=6), end)
+                    expected_searches.append(call(cursor.isoformat(), last.isoformat()))
+                    cursor = last + timedelta(days=1)
+                self.assertEqual(browser.search.call_args_list, expected_searches)
+
+    def test_explicit_single_date_diagnostic_is_still_collectible(self):
+        """NOT LIVE: same-day diagnostics remain local; no publication is requested."""
+        import json
+        import tempfile
+        from pathlib import Path
+        from datetime import datetime, timezone
+        from unittest.mock import Mock, patch
+        from scraper import local_county_source
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 12, 2, 12, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'NOTLIVE.json'
+            browser = Mock(hwnd=123)
+            result = dict(start_date='2026-11-25', end_date='2026-11-25', source_total=0,
+                          pages=1, source_complete=True, records=[])
+            argv = ['collector', '--window-handle', '123', '--start-date', '2026-11-25',
+                    '--end-date', '2026-11-25', '--output', str(output)]
+            with patch.object(native.sys, 'argv', argv), patch.object(native, 'datetime', Clock), \
+                    patch.object(native, 'EdgeCountyBrowser', return_value=browser), patch('builtins.print'), \
+                    patch.object(local_county_source, 'collect_window', return_value=result):
+                native.main()
+            browser.latest_published_date.assert_not_called()
+            browser.search.assert_called_once_with('2026-11-25', '2026-11-25')
+            data = json.loads(output.read_bytes())
+            self.assertEqual((data['start_date'], data['end_date']), ('2026-11-25', '2026-11-25'))
+            self.assertEqual(data['source_schema'], 1)
 
     def test_ambiguous_missing_or_nonliteral_explicit_bounds_fail_before_any_ui(self):
         import io

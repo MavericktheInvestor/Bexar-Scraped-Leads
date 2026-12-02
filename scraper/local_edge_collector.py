@@ -540,8 +540,8 @@ def main():
     parser.add_argument('--end-date', help='Explicit inclusive available end date (strict YYYY-MM-DD); requires --start-date')
     parser.add_argument('--latest-published', action='store_true',
                         help='Read the county Certified through footer; never assume the current UTC date')
-    parser.add_argument('--lookback-days', type=int, default=90,
-                        help='Latest-published mode: subtract 1..90 days from available end (default 90, 91 inclusive dates)')
+    parser.add_argument('--lookback-days', type=int, default=7,
+                        help='Latest-published mode: subtract 1..90 days from available end (default 7, 8 inclusive dates)')
     parser.add_argument('--checkpoint-dir', type=Path, help='Optional working cache of complete, checksum-verified windows; never published as a partial source')
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()

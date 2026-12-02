@@ -200,10 +200,13 @@ def publish_source(source_json, repo=REPOSITORY):
     if len(raw) > MAX_DECOMPRESSED:
         raise ValueError('Source exceeds decompressed size limit')
     source = _decode_source(raw)
-    if not isinstance(source, dict) or 'end_date' not in source:
+    if not isinstance(source, dict) or not {'start_date', 'end_date'} <= source.keys():
         raise ValueError('Invalid source field schema')
+    # Validate literal ASCII ISO bounds before deriving the explicit lookback.
+    # A same-date diagnostic collection is valid locally, but not publishable.
+    lookback_days = (_day(source['end_date']) - _day(source['start_date'])).days
     now = _utcnow()
-    start, end = resolve_local_source_bounds(source['end_date'], 90, now_utc=now)
+    start, end = resolve_local_source_bounds(source['end_date'], lookback_days, now_utc=now)
     _validate_source(source, start, end, _utcnow())
     # Stable gzip header and exact validated JSON bytes; no account data is added.
     compressed = gzip.compress(raw, mtime=0)
@@ -225,7 +228,7 @@ def publish_source(source_json, repo=REPOSITORY):
         payload['sha'] = sha
     _validate_source(source, start, end, _utcnow())
     publish_now = _utcnow()
-    resolve_local_source_bounds(end, 90, now_utc=publish_now)
+    resolve_local_source_bounds(end, lookback_days, now_utc=publish_now)
     _validate_capture_time(source['captured_at'], publish_now)
     _gh(['api', '--hostname', 'github.com', endpoint, '--method', 'PUT', '--input', '-'], payload)
     # Keep gzip bytes out of gh's raw stdout transport: resolve the exact target,
@@ -265,13 +268,13 @@ def publish_source(source_json, repo=REPOSITORY):
         raise RuntimeError('Remote source verification failed; no dispatch performed') from None
     # The workflow is pinned to the available index, not the UTC calendar date.
     dispatch_now = _utcnow()
-    resolve_local_source_bounds(end, 90, now_utc=dispatch_now)
+    resolve_local_source_bounds(end, lookback_days, now_utc=dispatch_now)
     _validate_source(source, start, end, dispatch_now)
     _gh(['api', '--hostname', 'github.com',
          f'repos/{REPOSITORY}/actions/workflows/main.yml/dispatches',
          '--method', 'POST', '--input', '-'],
         {'ref': 'main', 'inputs': {'source_mode': 'local', 'local_source_sha256': digest,
-                                   'lookback_days': '90', 'local_source_end_date': end}})
+                                   'lookback_days': str(lookback_days), 'local_source_end_date': end}})
     return digest
 
 

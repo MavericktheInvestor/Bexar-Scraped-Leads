@@ -1,8 +1,7 @@
 """
 Bexar County Motivated Seller Lead Scraper
 ==========================================
-Lead types: Affidavit of Heirship, Probate, Substitute Trustee,
-            Tax Delinquency, Divorce, Foreclosure (NOFC + TAXDEED)
+Focus types: AFFH, SUBTRST, NOFC, TAXDEED, LNCORPTX, LNIRS, LNFED, PRO, LP
 """
 
 import asyncio, json, re, csv, time, io, zipfile, tempfile, os
@@ -35,95 +34,59 @@ PROXY_LIST = [
 # ── Target lead types ONLY ────────────────────────────────────────────────────
 DOC_TYPE_MAP = {
     "AFFH":    "Affidavit of Heirship",
-    "PRO":     "Probate",
     "SUBTRST": "Substitute Trustee",
-    "TAXDLQ":  "Tax Delinquency",
-    "DIV":     "Divorce",
     "NOFC":    "Notice of Foreclosure",
     "TAXDEED": "Tax Deed",
+    "LNCORPTX": "Corporate Tax Lien",
+    "LNIRS":   "IRS Tax Lien",
+    "LNFED":   "Federal Tax Lien",
+    "PRO":     "Probate",
+    "LP":      "Lis Pendens",
 }
 TARGET_TYPES = set(DOC_TYPE_MAP.keys())
 
 # ── Portal word → standard code ───────────────────────────────────────────────
 TYPE_ALIAS = {
-    # Affidavit of Heirship
-    "AFFIDAVITOFHEIRSHIP":       "AFFH",
-    "AFFIDAVIT OF HEIRSHIP":     "AFFH",
-    "AFFIDAVITOFHEIRSHIPS":      "AFFH",
-    "AFFIDAVITOFHEIRS":          "AFFH",
-    "HEIRSHIPAFFIDAVIT":         "AFFH",
-    "HEIRSHIP":                  "AFFH",
-    "AFFH":                      "AFFH",
-    # Also catch plain AFFIDAVIT — Bexar often uses this for heirship docs
-    "AFFIDAVIT":                 "AFFH",
-
-    # Probate
-    "PROBATE":                   "PRO",
-    "PRO":                       "PRO",
-    "PROBATEDOCUMENT":           "PRO",
-    "PROBATEDOC":                "PRO",
-    "LETTERSTESTAMENTARY":       "PRO",
-    "LETTERSOFADMINISTRATION":   "PRO",
-    "WILLPROBATE":               "PRO",
-    "APPLICATIONFORPROBATE":     "PRO",
-    "INVENTORYANDAPPRAISEMENT":  "PRO",
-
-    # Substitute Trustee — filed right before foreclosure sale
-    "SUBSTITUTETRUSTEE":         "SUBTRST",
-    "SUBSTITUTE TRUSTEE":        "SUBTRST",
-    "SUBSTITUTIONOFTRUSTEE":     "SUBTRST",
-    "SUBSTITUTION OF TRUSTEE":   "SUBTRST",
-    "APPOINTMENTOFSUBSTITUTE":   "SUBTRST",
-    "SUBTRUSTEE":                "SUBTRST",
-    "SUBTRST":                   "SUBTRST",
-    "APPOINTMENTOFSUBTRUSTEEE":  "SUBTRST",
-
-    # Tax Delinquency
-    "TAXDELINQUENCY":            "TAXDLQ",
-    "TAX DELINQUENCY":           "TAXDLQ",
-    "TAXDLQ":                    "TAXDLQ",
-    "DELINQUENTTAX":             "TAXDLQ",
-    "DELINQUENT TAX":            "TAXDLQ",
-    "TAXLIEN":                   "TAXDLQ",
-    "TAX LIEN":                  "TAXDLQ",
-    "STATETAXLIEN":              "TAXDLQ",
-    "STATE TAX LIEN":            "TAXDLQ",
-    "IRSLIEN":                   "TAXDLQ",
-    "IRS LIEN":                  "TAXDLQ",
-    "FEDERALLIEN":               "TAXDLQ",
-    "FEDERAL LIEN":              "TAXDLQ",
-    "LNCORPTX":                  "TAXDLQ",
-    "LNIRS":                     "TAXDLQ",
-    "LNFED":                     "TAXDLQ",
-    "RELEASEOFSTATETAXLIEN":     "TAXDLQ",
-
-    # Divorce
-    "DIVORCE":                   "DIV",
-    "DIV":                       "DIV",
-    "DIVORCEDECREE":             "DIV",
-    "DIVORCE DECREE":            "DIV",
-    "DOMESTICRELATIONS":         "DIV",
-    "DOMESTIC RELATIONS":        "DIV",
-    "DIVORCEFINALDECREE":        "DIV",
-    "FINALDECREEOFDIVORCE":      "DIV",
-    "DRJUD":                     "DIV",
-    "DOMESTICJUDGMENT":          "DIV",
-
-    # Foreclosure
-    "NOTICEOFFORECLOSURE":       "NOFC",
-    "NOTICE OF FORECLOSURE":     "NOFC",
-    "NOFC":                      "NOFC",
-    "FORECLOSURE":               "NOFC",
-    "NOTICEOFTRUSTEE":           "NOFC",
-    "NOTICE OF TRUSTEE":         "NOFC",
-    "NOTICEOFTRUSTEESALE":       "NOFC",
-    "NOTICE OF TRUSTEE SALE":    "NOFC",
-    "TRUSTEE SALE":              "NOFC",
-    "TAXDEED":                   "TAXDEED",
-    "TAX DEED":                  "TAXDEED",
-    "LISPENDENS":                "NOFC",   # lis pendens = pre-foreclosure
-    "LIS PENDENS":               "NOFC",
-    "LP":                        "NOFC",
+    "AFFIDAVITOFHEIRSHIP": "AFFH",
+    "AFFIDAVITOFHEIRSHIPS": "AFFH",
+    "AFFIDAVITOFHEIRS": "AFFH",
+    "HEIRSHIPAFFIDAVIT": "AFFH",
+    "HEIRSHIP": "AFFH",
+    "AFFH": "AFFH",
+    "PROBATE": "PRO",
+    "PRO": "PRO",
+    "PROBATEDOCUMENT": "PRO",
+    "PROBATEDOC": "PRO",
+    "LETTERSTESTAMENTARY": "PRO",
+    "LETTERSOFADMINISTRATION": "PRO",
+    "WILLPROBATE": "PRO",
+    "APPLICATIONFORPROBATE": "PRO",
+    "INVENTORYANDAPPRAISEMENT": "PRO",
+    "SUBSTITUTETRUSTEE": "SUBTRST",
+    "SUBSTITUTIONOFTRUSTEE": "SUBTRST",
+    "APPOINTMENTOFSUBSTITUTETRUSTEE": "SUBTRST",
+    "APPOINTMENTOFSUBTRUSTEE": "SUBTRST",
+    "APPOINTMENTOFSUBTRUSTEEE": "SUBTRST",
+    "SUBTRUSTEE": "SUBTRST",
+    "SUBTRST": "SUBTRST",
+    "CORPTAXLIEN": "LNCORPTX",
+    "CORPORATETAXLIEN": "LNCORPTX",
+    "CORPORATIONTAXLIEN": "LNCORPTX",
+    "LNCORPTX": "LNCORPTX",
+    "IRSLIEN": "LNIRS",
+    "IRSTAXLIEN": "LNIRS",
+    "LNIRS": "LNIRS",
+    "FEDERALLIEN": "LNFED",
+    "FEDERALTAXLIEN": "LNFED",
+    "LNFED": "LNFED",
+    "NOTICEOFFORECLOSURE": "NOFC",
+    "NOFC": "NOFC",
+    "FORECLOSURE": "NOFC",
+    "NOTICEOFTRUSTEESALE": "NOFC",
+    "TRUSTEESALE": "NOFC",
+    "TAXDEED": "TAXDEED",
+    "LISPENDENS": "LP",
+    "LP": "LP",
 }
 
 SHEET_HEADERS = [
@@ -162,20 +125,20 @@ def to_iso(raw):
 
 def safe(v): return str(v).strip() if v else ""
 def parse_amt(raw):
-    c = re.sub(r"[^\d.]","",str(raw or ""))
-    try: return float(c)
-    except: return 0.0
+    text = str(raw or "").strip()
+    if not re.fullmatch(r"\$?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?", text):
+        return 0.0
+    try:
+        amount = float(text.replace("$", "").replace(",", ""))
+        return amount if 0 <= amount < float("inf") else 0.0
+    except (ValueError, OverflowError):
+        return 0.0
 
 def normalise_type(raw):
     """Convert any portal doc type string → (standard_code, label, is_target)."""
     if not raw: return "OTHER","Other",False
-    key  = re.sub(r"\s+","",raw.strip().upper())
-    code = TYPE_ALIAS.get(key)
-    if not code:
-        for ak, ac in TYPE_ALIAS.items():
-            if key.startswith(ak) or ak.startswith(key):
-                code = ac; break
-    if not code: code = key
+    key = re.sub(r"[\s\"']+", "", str(raw).strip().upper())
+    code = TYPE_ALIAS.get(key, key)
     label     = DOC_TYPE_MAP.get(code, raw.title())
     is_target = code in TARGET_TYPES
     return code, label, is_target
@@ -202,60 +165,79 @@ def split_name(full):
 
 # ── Scoring ───────────────────────────────────────────────────────────────────
 def score_record(r, cutoff):
-    """
-    Score focused on the 6 target lead types.
-    Base 30 + type bonus + modifiers. Max 100.
-    """
-    flags=[]; sc=30
-    dt  = r.get("doc_type","")
-    amt = r.get("amount",0.0)
+    """Original spec: base 30, ten per unique signal, then explicit modifiers."""
+    type_flags = {
+        "LP": "Lis pendens", "NOFC": "Pre-foreclosure", "PRO": "Probate / estate",
+        "LNCORPTX": "Tax lien", "LNIRS": "Tax lien", "LNFED": "Tax lien",
+        "AFFH": "Affidavit of heirship", "SUBTRST": "Substitute trustee",
+        "TAXDEED": "Tax deed",
+    }
+    flags = []
+    doc_types = set(r.get("doc_types") or [r.get("doc_type", "")])
+    for code, flag in type_flags.items():
+        if code in doc_types and flag not in flags:
+            flags.append(flag)
     own = (r.get("owner") or "").upper()
-    fd  = r.get("filed","")
-
-    # ── Type scores ───────────────────────────────────────────────────────
-    if dt == "SUBTRST":
-        flags.append("Substitute trustee")
-        sc += 35   # Imminent foreclosure — hottest signal
-    if dt in ("NOFC","TAXDEED"):
-        flags.append("Pre-foreclosure")
-        sc += 30   # Active foreclosure
-    if dt == "TAXDLQ":
-        flags.append("Tax delinquency")
-        sc += 25   # Financial distress
-    if dt == "DIV":
-        flags.append("Divorce")
-        sc += 22   # Forced sale situation
-    if dt == "AFFH":
-        flags.append("Affidavit of heirship")
-        sc += 20   # Estate/heirs want quick sale
-    if dt == "PRO":
-        flags.append("Probate / estate")
-        sc += 18   # Estate situation
-
-    # ── Combo bonuses ─────────────────────────────────────────────────────
-    if "Substitute trustee" in flags and "Pre-foreclosure" in flags:
-        sc += 15   # Double foreclosure signal
-    if "Tax delinquency" in flags and "Pre-foreclosure" in flags:
-        sc += 10   # Tax + foreclosure = very motivated
-
-    # ── LLC/Corp owner ─────────────────────────────────────────────────────
-    if any(k in own for k in ("LLC","INC","CORP","LTD","TRUST")):
-        flags.append("LLC / corp owner"); sc += 8
-
-    # ── Amount ────────────────────────────────────────────────────────────
-    if amt > 100_000: sc += 10
-    elif amt > 50_000: sc += 7
-    elif amt > 10_000: sc += 4
-
-    # ── Recency ──────────────────────────────────────────────────────────
-    if fd and fd >= cutoff:
-        flags.append("New this week"); sc += 5
-
-    # ── Has address ──────────────────────────────────────────────────────
-    if r.get("prop_address") and r["prop_address"] not in ("N/A",""):
+    if re.search(r"\b(?:LLC|L\.L\.C\.?|INC|CORP|LTD|CORPORATION|INCORPORATED)\b", own):
+        flags.append("LLC / corp owner")
+    try:
+        filed = datetime.fromisoformat(str(r.get("filed") or "")).date()
+        boundary = datetime.strptime(cutoff[:10], "%Y-%m-%d").date()
+        if boundary <= filed <= boundary + timedelta(days=7):
+            flags.append("New this week")
+    except (ValueError, TypeError):
+        pass
+    sc = 30 + 10 * len(set(flags))
+    if {"LP", "NOFC"} <= doc_types:
+        sc += 20
+    amt = parse_amt(r.get("amount"))
+    if amt > 100_000:
+        sc += 15
+    elif amt > 50_000:
+        sc += 10
+    if "New this week" in flags:
         sc += 5
+    if safe(r.get("prop_address")).upper() not in ("", "N/A", "-"):
+        sc += 5
+    return flags, max(0, min(sc, 100))
 
-    return flags, min(sc, 100)
+def merge_owner_records(records, cutoff):
+    """Merge deterministically, then score the unique owner signals exactly once.
+
+    Amount is the maximum documented debt, never a fabricated sum. Addresses
+    are selected as whole groups from one filing; source owners/IDs stay literal.
+    """
+    groups = {}
+    for index, record in enumerate(records):
+        key = re.sub(r"[^A-Z0-9 ]", "", (record.get("owner") or "").upper().strip())
+        key = re.sub(r"\s+", " ", key)
+        groups.setdefault(key or ("anonymous", index), []).append(record)
+    merged = []
+    for docs in groups.values():
+        ordered = sorted(docs, key=lambda r: (-r.get("score", 0),
+                                              r.get("doc_type", ""), r.get("doc_num", "")))
+        record = dict(ordered[0])
+        record["amount"] = max(parse_amt(doc.get("amount")) for doc in docs)
+        for fields in (("prop_address", "prop_city", "prop_state", "prop_zip"),
+                       ("mail_address", "mail_city", "mail_state", "mail_zip")):
+            for doc in ordered:
+                if safe(doc.get(fields[0])).upper() not in ("", "N/A", "-"):
+                    for field in fields:
+                        record[field] = doc.get(field, "")
+                    break
+        record["doc_types"] = sorted({r.get("doc_type", "") for r in docs if r.get("doc_type")})
+        record["doc_num"] = " | ".join(sorted({r.get("doc_num", "") for r in docs if r.get("doc_num")}))
+        dates = []
+        for doc in docs:
+            try:
+                dates.append(datetime.fromisoformat(str(doc.get("filed") or "")).date())
+            except (ValueError, TypeError):
+                pass
+        record["filed"] = max(dates).isoformat() if dates else ""
+        record["flags"], record["score"] = score_record(record, cutoff)
+        merged.append(record)
+    return merged
+
 
 # ── Proxy ─────────────────────────────────────────────────────────────────────
 def get_proxy_url(host,port):
@@ -760,7 +742,7 @@ def export_csv(records,path):
                 "Property State":r.get("prop_state","TX"),
                 "Property Zip":r.get("prop_zip",""),
                 "Lead Type":r.get("cat_label",""),
-                "Document Type":r.get("doc_type",""),
+                "Document Type":" | ".join(r.get("doc_types") or [r.get("doc_type", "")]),
                 "Date Filed":r.get("filed",""),
                 "Document Number":r.get("doc_num",""),
                 "Amount/Debt Owed":r.get("amount",""),
@@ -803,7 +785,7 @@ def push_to_sheets(records):
                 r.get("mail_state","TX"),r.get("mail_zip",""),
                 r.get("prop_address",""),r.get("prop_city","San Antonio"),
                 r.get("prop_state","TX"),r.get("prop_zip",""),
-                r.get("cat_label",""),r.get("doc_type",""),
+                r.get("cat_label","")," | ".join(r.get("doc_types") or [r.get("doc_type", "")]),
                 r.get("filed",""),r.get("doc_num",""),
                 str(r.get("amount","")),str(r.get("score",0)),
                 " | ".join(r.get("flags",[])),
@@ -936,10 +918,19 @@ async def main():
 
     print(f"\n  Raw: {len(all_recs)} | Unique: {len(unique)} | In window: {len(in_window)}")
 
+    # Ambiguous public labels are review metadata, never proof of a subtype.
+    classification_review_counts = {}
+    for record in in_window:
+        raw_key = re.sub(r"[\s\"']+", "", str(record.get("raw_type") or "").upper())
+        if raw_key in ("AFFIDAVIT", "APPOINTMENT"):
+            classification_review_counts[raw_key] = classification_review_counts.get(raw_key, 0) + 1
+
     # Enrichment is optional and only requested after complete collection.
     print("\n📦 Loading BCAD parcel data …")
     parcel = ParcelLookup(owners=[r.get("owner", "") for r in in_window if r.get("is_motivated")])
 
+    # Scoring freshness is the actual UTC week, independent of collection bounds.
+    weekly_cutoff = (datetime.utcnow() - timedelta(days=7)).strftime("%Y-%m-%d")
     # Enrich + score — keep only target types
     motivated=[]
     for r in in_window:
@@ -952,7 +943,7 @@ async def main():
                 if safe(r.get(fields[0])).upper() in ("", "N/A", "-") and hit.get(fields[0]):
                     for field in fields:
                         r[field] = hit.get(field, "")
-        r["flags"],r["score"]=score_record(r,s_iso)
+        r["flags"],r["score"]=score_record(r,weekly_cutoff)
         if r.get("is_motivated"):
             motivated.append(r)
 
@@ -961,60 +952,22 @@ async def main():
     # Freeze ALL enriched SUBTRST filings before owner merge or exclusions.
     # Use in_window, not motivated: no score/business/contact predicate applies.
     try:
-        from scraper.subtrst_sheet_sync import capture_subtrst, persist_archive
+        from scraper.subtrst_sheet_sync import capture_subtrst, persist_archive, select_source, SyncError
     except ModuleNotFoundError:
-        from subtrst_sheet_sync import capture_subtrst, persist_archive
+        from subtrst_sheet_sync import capture_subtrst, persist_archive, select_source, SyncError
     subtrst_capture = capture_subtrst(in_window)
+    # A narrower taxonomy cannot resolve an existing archive identity conflict.
+    # Compare literal IDs/owners even when today's label is ambiguous/non-target.
+    archive_path = DATA_DIR / "subtrst_records.json"
+    if archive_path.exists():
+        historical = select_source(json.loads(archive_path.read_text(encoding="utf-8")))
+        old_owners = {record["doc_num"]: record["owner"] for record in historical}
+        for record in in_window:
+            if record.get("doc_num") in old_owners and old_owners[record["doc_num"]] != record.get("owner"):
+                raise SyncError("Archive identity has conflicting owners; recover original source")
 
-    # ── Owner-level merge ─────────────────────────────────────────────────────
-    # If the same owner has multiple filings, stack their flags/doc types and
-    # keep the highest score. This prevents burning 2 skip traces on one person.
-    def owner_key(r):
-        """Normalised key: uppercase, strip punctuation, last+first tokens."""
-        raw = re.sub(r"[^A-Z0-9 ]", "", (r.get("owner") or "").upper().strip())
-        return re.sub(r"\s+", " ", raw)
-
-    owner_map = {}
-    for r in motivated:
-        k = owner_key(r)
-        if not k:
-            owner_map[id(r)] = r   # anonymous — keep as-is
-            continue
-        if k not in owner_map:
-            owner_map[k] = dict(r)
-            owner_map[k]["_doc_types"] = [r.get("doc_type","")]
-            owner_map[k]["_doc_nums"]  = [r.get("doc_num","")]
-        else:
-            existing = owner_map[k]
-            # Stack doc types and flags
-            dt = r.get("doc_type","")
-            if dt and dt not in existing["_doc_types"]:
-                existing["_doc_types"].append(dt)
-            dn = r.get("doc_num","")
-            if dn and dn not in existing["_doc_nums"]:
-                existing["_doc_nums"].append(dn)
-            for flag in r.get("flags",[]):
-                if flag not in existing["flags"]:
-                    existing["flags"].append(flag)
-            # Raise score if stacking distress signals (cap 100)
-            if r["score"] > existing["score"]:
-                existing["score"] = r["score"]
-            if len(existing["_doc_types"]) > 1:
-                existing["score"] = min(existing["score"] + 10, 100)
-                if "Multiple distress signals" not in existing["flags"]:
-                    existing["flags"].append("Multiple distress signals")
-            # Prefer the record with the best address
-            if not existing.get("prop_address") and r.get("prop_address"):
-                for f in ["prop_address","prop_city","prop_zip",
-                          "mail_address","mail_city","mail_state","mail_zip"]:
-                    existing[f] = r.get(f, existing.get(f,""))
-
-    motivated = list(owner_map.values())
-    # Rebuild doc_num as pipe-joined list for multi-filing owners
-    for r in motivated:
-        if "_doc_nums" in r:
-            r["doc_num"] = " | ".join(r.pop("_doc_nums"))
-            r.pop("_doc_types", None)
+    # Recompute after merge: no repeated generic distress compounding.
+    motivated = merge_owner_records(motivated, weekly_cutoff)
 
     motivated.sort(key=lambda x:x["score"],reverse=True)
     print(f"  ✅ After owner merge: {len(motivated)} unique owners")
@@ -1096,6 +1049,7 @@ async def main():
         "fetched_at":   datetime.utcnow().isoformat()+"Z",
         "source":       "Bexar County Clerk / BCAD",
         "data_range":   f"{s_iso} to {e_iso}",
+        "classification_review_counts": classification_review_counts,
         "total":        len(motivated),
         "with_address": with_addr,
         "records":      motivated,

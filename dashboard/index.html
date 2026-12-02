@@ -326,7 +326,7 @@ header .spacer{flex:1}
     <div class="value blue" id="statFC">—</div>
   </div>
   <div class="stat-block">
-    <div class="label">Probate</div>
+    <div class="label">Estate / Probate</div>
     <div class="value accent" id="statPRO">—</div>
   </div>
   <div class="stat-block">
@@ -404,6 +404,26 @@ let activeFlags = new Set();
 let countsByType = {};
 let countsByFlag = {};
 
+const FOCUS_TYPES = ['AFFH','SUBTRST','NOFC','TAXDEED','LNCORPTX','LNIRS','LNFED','PRO','LP'];
+const TYPE_LABELS = {
+  AFFH:'Affidavit of Heirship',SUBTRST:'Substitute Trustee',
+  LP:'Lis Pendens',NOFC:'Notice of Foreclosure',TAXDEED:'Tax Deed',
+  LNCORPTX:'Corporate Tax Lien',LNIRS:'IRS Lien',LNFED:'Federal Lien',PRO:'Probate',
+  JUD:'Judgment',CCJ:'Certified Judgment',DRJUD:'Domestic Judgment',
+  LN:'Lien',LNMECH:'Mechanic Lien',LNHOA:'HOA Lien',MEDLN:'Medicaid Lien',
+  NOC:'Notice of Commencement',RELLP:'Release Lis Pendens',
+};
+// A merged lead belongs to each distinct code; never rewrite the source record.
+function recordTypes(r) {
+  const types = [r.doc_type, ...(Array.isArray(r.doc_types) ? r.doc_types : [])]
+    .filter(t => typeof t === 'string' && t.length > 0);
+  return [...new Set(types.length ? types : ['OTHER'])];
+}
+function typeLabel(t) {
+  const label = Object.hasOwn(TYPE_LABELS, t) ? TYPE_LABELS[t] : t;
+  return FOCUS_TYPES.includes(t) ? label : `Legacy: ${label}`;
+}
+
 // ── Boot ─────────────────────────────────────────────────────────────────
 window.addEventListener('DOMContentLoaded', loadData);
 
@@ -437,17 +457,19 @@ function ingestData(data) {
   document.getElementById('statAddr').textContent  = (data.with_address || 0).toLocaleString();
   document.getElementById('statHigh').textContent  = allRecords.filter(r => r.score >= 70).length;
   document.getElementById('statFC').textContent    = allRecords.filter(r =>
-    ['LP','NOFC','TAXDEED'].includes(r.doc_type)).length;
-  document.getElementById('statPRO').textContent   = allRecords.filter(r => r.doc_type === 'PRO').length;
+    recordTypes(r).some(t => ['LP','NOFC','TAXDEED'].includes(t))).length;
+  document.getElementById('statPRO').textContent   = allRecords.filter(r =>
+    recordTypes(r).some(t => ['AFFH','PRO'].includes(t))).length;
   document.getElementById('statTax').textContent   = allRecords.filter(r =>
-    ['LNCORPTX','LNIRS','LNFED','TAXDEED'].includes(r.doc_type)).length;
+    recordTypes(r).some(t => ['LNCORPTX','LNIRS','LNFED','TAXDEED'].includes(t))).length;
 
   // Count filters
-  countsByType = {};
+  countsByType = Object.create(null);
   countsByFlag = {};
   allRecords.forEach(r => {
-    const t = r.doc_type || 'OTHER';
-    countsByType[t] = (countsByType[t] || 0) + 1;
+    recordTypes(r).forEach(t => {
+      countsByType[t] = (countsByType[t] || 0) + 1;
+    });
     (r.flags || []).forEach(f => {
       countsByFlag[f] = (countsByFlag[f] || 0) + 1;
     });
@@ -457,8 +479,8 @@ function ingestData(data) {
   buildTypeFilters();
   buildFlagFilters();
 
-  // Show all
-  activeTypes = new Set(Object.keys(countsByType));
+  // Focus types by default; historical types remain available as opt-in filters.
+  activeTypes = new Set(FOCUS_TYPES);
   activeFlags = new Set();  // no flag filter by default
   applyFilters();
   showLoading(false);
@@ -467,22 +489,15 @@ function ingestData(data) {
 // ── Filters ──────────────────────────────────────────────────────────────
 function buildTypeFilters() {
   const container = document.getElementById('typeFilters');
-  const LABELS = {
-    LP:'Lis Pendens',NOFC:'Notice of Foreclosure',TAXDEED:'Tax Deed',
-    JUD:'Judgment',CCJ:'Certified Judgment',DRJUD:'Domestic Judgment',
-    LNCORPTX:'Corp Tax Lien',LNIRS:'IRS Lien',LNFED:'Federal Lien',
-    LN:'Lien',LNMECH:'Mechanic Lien',LNHOA:'HOA Lien',
-    MEDLN:'Medicaid Lien',PRO:'Probate',NOC:'Notice of Commencement',
-    RELLP:'Release Lis Pendens',
-  };
-  container.innerHTML = Object.entries(countsByType)
-    .sort((a,b) => b[1]-a[1])
-    .map(([t,n]) => `
+  const legacy = Object.keys(countsByType).filter(t => !FOCUS_TYPES.includes(t))
+    .sort((a,b) => countsByType[b]-countsByType[a]);
+  container.innerHTML = [...FOCUS_TYPES, ...legacy]
+    .map(t => `
       <label class="filter-chip">
-        <input type="checkbox" checked data-type="${t}"
-               onchange="toggleType('${t}',this.checked)"/>
-        <span class="chip-label">${LABELS[t]||t}</span>
-        <span class="chip-count">${n}</span>
+        <input type="checkbox" ${FOCUS_TYPES.includes(t) ? 'checked' : ''} data-type="${esc(t)}"
+               onchange="toggleType(this.dataset.type,this.checked)"/>
+        <span class="chip-label">${esc(typeLabel(t))}</span>
+        <span class="chip-count">${countsByType[t] || 0}</span>
       </label>`).join('');
 }
 
@@ -521,7 +536,7 @@ function applyFilters() {
   const sort  = document.getElementById('sortSelect').value;
 
   filtered = allRecords.filter(r => {
-    if (!activeTypes.has(r.doc_type)) return false;
+    if (!recordTypes(r).some(t => activeTypes.has(t))) return false;
     if (r.score < minSc) return false;
     if (activeFlags.size > 0) {
       const rFlags = new Set(r.flags || []);
@@ -583,7 +598,7 @@ function cardHTML(r, i) {
       <div class="card-meta">
         <div class="card-owner">${esc(r.owner||'Unknown Owner')}</div>
         <div class="card-type-row">
-          <span class="type-badge">${esc(r.doc_type||'')}</span>
+          ${recordTypes(r).map(t => `<span class="type-badge">${esc(FOCUS_TYPES.includes(t) ? t : typeLabel(t))}</span>`).join('')}
           <span class="filed-date">${esc(r.filed||'')}</span>
         </div>
       </div>
@@ -602,7 +617,7 @@ function cardHTML(r, i) {
         </div>
         <div class="detail-cell">
           <div class="detail-label">Lead Type</div>
-          <div class="detail-val">${esc(r.cat_label||r.doc_type||'—')}</div>
+          <div class="detail-val">${esc(recordTypes(r).map(typeLabel).join(' | '))}</div>
         </div>
         <div class="detail-cell">
           <div class="detail-label">Grantee / Lender</div>
@@ -625,7 +640,7 @@ function cardHTML(r, i) {
         <a class="card-link primary" href="${clerkUrl}" target="_blank" rel="noopener"
            onclick="event.stopPropagation()">View Clerk Record ↗</a>
         <a class="card-link secondary" href="#"
-           onclick="event.stopPropagation();copyRecord(${JSON.stringify(r).replace(/"/g,'&quot;')})">Copy</a>
+           onclick="event.stopPropagation();copyRecord(${esc(JSON.stringify(r))})">Copy</a>
       </div>
     </div>
   </div>`;
@@ -663,7 +678,7 @@ function exportCSV() {
       first, last,
       r.mail_address||'', r.mail_city||'', r.mail_state||'TX', r.mail_zip||'',
       r.prop_address||'', r.prop_city||'', r.prop_state||'TX', r.prop_zip||'',
-      r.cat_label||'', r.doc_type||'', r.filed||'', r.doc_num||'',
+      recordTypes(r).map(typeLabel).join(' | '), recordTypes(r).join('|'), r.filed||'', r.doc_num||'',
       r.amount||'', r.score||0,
       (r.flags||[]).join(' | '),
       'Bexar County Clerk', r.clerk_url||''
