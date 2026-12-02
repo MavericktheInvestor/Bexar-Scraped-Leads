@@ -810,7 +810,10 @@ class NativeFreshnessTests(unittest.TestCase):
                                 pages=1, source_complete=True, records=[])
                 argv = ['collector', '--window-handle', '123', '--start-date', '2026-11-25',
                         '--end-date', '2026-12-02', '--checkpoint-dir', str(cache), '--output', str(output)]
+                # Freeze the loader's production-clock seam as well as the
+                # native clock; otherwise this synthetic capture ages in real time.
                 with patch.object(native, 'datetime', Clock), patch.object(native.sys, 'argv', argv), \
+                        patch.object(local_source_handoff, '_utcnow', side_effect=lambda: Clock.current), \
                         patch.object(native, 'EdgeCountyBrowser', return_value=Mock(hwnd=123)), \
                         patch.object(local_county_source, 'collect_window', side_effect=collect), patch('builtins.print'):
                     if expires:
