@@ -429,9 +429,10 @@ def load_history(repo):
 
 class CRMClient:
     """GET allowlist only; redirects are blocked before credentials can follow."""
-    def __init__(self, env, opener=None, sleep=None):
+    def __init__(self, env, opener=None, sleep=None, clock=None):
         import time
         import urllib.request
+        from threading import Lock
         if env.get('GHL_LOCATION_ID') != LOCATION or not env.get('GHL_API_KEY'):
             raise MasterError('Missing CRM credentials or wrong location')
         class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -439,7 +440,32 @@ class CRMClient:
                 raise MasterError('CRM redirect refused')
         self.opener = opener or urllib.request.build_opener(NoRedirect())
         self.sleep = sleep or time.sleep
+        self.clock = clock or time.monotonic
+        self._request_lock = Lock()
+        self._next_request = self.clock()
         self.key = env['GHL_API_KEY']
+
+    def _open(self, request):
+        from math import isfinite
+        from urllib.error import HTTPError
+        # Hold through dispatch/429 handling so a worker cannot overtake either
+        # a paced request or a newly received server cooldown.
+        with self._request_lock:
+            while (delay := self._next_request - self.clock()) > 0:
+                self.sleep(delay)
+            self._next_request = self.clock() + 0.125
+            try:
+                return self.opener.open(request, timeout=45)
+            except HTTPError as exc:
+                if exc.code == 429:
+                    try:
+                        delay = float(exc.headers.get('Retry-After', ''))
+                        if not isfinite(delay) or delay < 0:
+                            delay = 11.0
+                    except (TypeError, ValueError, AttributeError):
+                        delay = 11.0
+                    self._next_request = max(self._next_request, self.clock() + delay)
+                raise
 
     def get(self, url):
         from urllib.parse import urlsplit
@@ -458,7 +484,7 @@ class CRMClient:
                           'User-Agent': 'HermesCRMIntegration/1.0'})
         for attempt in range(3):
             try:
-                with self.opener.open(request, timeout=45) as response:
+                with self._open(request) as response:
                     body = json.loads(response.read())
                 if not isinstance(body, dict):
                     raise MasterError('Invalid CRM response object')
@@ -467,7 +493,12 @@ class CRMClient:
                 retry = exc.code in (429, 500, 502, 503, 504)
                 exc.close()
                 if not retry or attempt == 2:
-                    raise MasterError('CRM HTTP read failed') from None
+                    status = str(exc.code) if exc.code in (401, 403, 404, 429, 500, 502, 503, 504) else 'other'
+                    stage = ('contacts' if parts.path == '/contacts/' else
+                             'notes' if parts.path.endswith('/notes') else 'metadata')
+                    raise MasterError(f'CRM HTTP read failed (status={status}; stage={stage})') from None
+                if exc.code == 429:
+                    continue  # The next dispatch observes the shared cooldown.
             except (URLError, TimeoutError, OSError):
                 if attempt == 2:
                     raise MasterError('CRM network read failed') from None
