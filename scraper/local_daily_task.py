@@ -105,6 +105,9 @@ def build_task_xml(*, owner_sid, pythonw, runtime_dir, runtime_sha256,
         ('Enabled', 'true'), ('WakeToRun', 'false'), ('ExecutionTimeLimit', 'PT3H'),
     ):
         node(settings, key, value)
+    restart = node(settings, 'RestartOnFailure')
+    node(restart, 'Interval', 'PT10M')
+    node(restart, 'Count', '2')
     execution = node(node(root, 'Actions', Context='Owner'), 'Exec')
     node(execution, 'Command', str(pythonw))
     entry = _windows_path(runtime_dir) / 'scraper' / 'local_daily_task.py'

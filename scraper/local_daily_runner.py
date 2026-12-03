@@ -95,13 +95,104 @@ _RESUMABLE = {'dispatch_started', 'dispatch_accepted', 'correlating', 'monitorin
               'processing_verified', 'pages_dispatch_started', 'pages_monitoring'}
 
 
+_RETRY_CATEGORIES = {'search_not_ready': {'startup', 'certification', 'search'},
+                     'date_readback_pending': {'search'}}
+_STAGES = {'startup', 'certification', 'search', 'pagination', 'finalization'}
+_FAILURE_PREFIX = b'COUNTY_COLLECTOR_FAILURE '
+
+
+def _collector_diagnostic(stderr):
+    """Consume only a single bounded controlled marker, never retain stderr."""
+    unknown = dict(version=1, category='unknown', stage='startup', retryable=False)
+    if not isinstance(stderr, bytes) or len(stderr) > 65536:
+        return unknown
+    markers = [line[len(_FAILURE_PREFIX):] for line in stderr.splitlines()
+               if line.startswith(_FAILURE_PREFIX)]
+    if len(markers) != 1 or len(markers[0]) > 256:
+        return unknown
+    try:
+        def unique(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError('Duplicate marker key')
+                result[key] = value
+            return result
+        marker = json.loads(markers[0], object_pairs_hook=unique)
+        if (not isinstance(marker, dict) or set(marker) != {'version', 'category', 'stage', 'retryable'}
+                or type(marker['version']) is not int or marker['version'] != 1
+                or not isinstance(marker['stage'], str) or marker['stage'] not in _STAGES
+                or not isinstance(marker['category'], str) or type(marker['retryable']) is not bool):
+            return unknown
+        category, stage = marker['category'], marker['stage']
+        if category == 'unknown' and marker['retryable'] is False:
+            return marker
+        if marker['retryable'] is True and stage in _RETRY_CATEGORIES.get(category, set()):
+            return marker
+    except (ValueError, TypeError, RecursionError):
+        pass
+    return unknown
+
+
+def _complete_checkpoints(directory):
+    """Count bounded checksum/schema-verified windows; never copy their rows."""
+    from scraper.local_source_handoff import load_local_source
+    if not directory.exists() or directory.is_symlink():
+        return 0
+    count = 0
+    for index, path in enumerate(directory.glob('*.json')):
+        if index >= 16:
+            break
+        try:
+            match = re.fullmatch(r'(\d{4}-\d{2}-\d{2})_(\d{4}-\d{2}-\d{2})\.json', path.name)
+            checksum = path.with_suffix('.sha256')
+            if (not match or path.is_symlink() or checksum.is_symlink()
+                    or path.stat().st_size > 16 * 1024 * 1024 or checksum.stat().st_size != 64):
+                continue
+            digest = checksum.read_text(encoding='ascii')
+            raw = path.read_bytes()
+            if not re.fullmatch('[0-9a-f]{64}', digest) or hashlib.sha256(raw).hexdigest() != digest:
+                continue
+            captured = _timestamp(json.loads(raw)['captured_at'])
+            load_local_source(path, digest, *match.groups(), now_utc=captured)
+            count += 1
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, RecursionError):
+            continue
+    return count
+
+
+def _prepublication(receipt, path):
+    # A failed collection must have neither accepted source nor mutation intent.
+    allowed = {'schema', 'local_day', 'state', 'runtime_sha256', 'source_file', 'receipt_file',
+               'processing_complete', 'downstream_complete', 'created_at',
+               'collection_failed_at', 'collection_failure'}
+    if set(receipt) - allowed or receipt.get('processing_complete') not in (None, False) or receipt.get('downstream_complete') not in (None, False):
+        return False
+    source = path.parent / 'source.json'
+    if source.exists() or source.is_symlink() or source.with_suffix('.json.partial').exists():
+        return False
+    if receipt.get('source_file') is not None and Path(receipt['source_file']).resolve() != source.resolve():
+        return False
+    log = path.parent / 'status.log'
+    if log.exists():
+        if log.is_symlink() or log.stat().st_size > 1024 * 1024:
+            return False
+        if any(line.rsplit(' ', 1)[-1] not in {'collecting', 'collection_failed'}
+               for line in log.read_text(encoding='utf-8').splitlines()):
+            return False
+    return True
+
+
 def _guard_receipts(runs, day):
-    completed, active = None, []
-    for folder in sorted(runs.iterdir()):
+    completed, active, failures, today = None, [], [], 0
+    processing_failed = False
+    for folder in runs.iterdir():
         if folder.is_symlink() or not folder.is_dir():
             raise Blocked('Unexpected private run path')
         path = folder / 'receipt.json'
         try:
+            if path.is_symlink() or path.stat().st_size > 65536:
+                raise ValueError('Invalid receipt file')
             receipt = json.loads(path.read_text(encoding='utf-8'))
             state, old_day = receipt['state'], receipt['local_day']
             date.fromisoformat(old_day)
@@ -109,6 +200,7 @@ def _guard_receipts(runs, day):
             raise Blocked('Unreadable or incomplete receipt; inspect before retrying') from None
         if not isinstance(state, str):
             raise Blocked('Unknown receipt state')
+        today += old_day == day
         if state in _RESUMABLE:
             if (not _sha(receipt.get('source_commit')) or not _sha(receipt.get('source_blob_sha'))
                     or not isinstance(receipt.get('source_sha256'), str)
@@ -122,14 +214,40 @@ def _guard_receipts(runs, day):
                 raise Blocked('Completion receipt lacks verified processing/downstream success')
             if old_day == day:
                 completed = receipt
-        elif state in {'collection_failed', 'processing_failed'}:
+        elif state == 'collection_failed':
+            if not _prepublication(receipt, path):
+                raise Blocked('Collection failure has ambiguous publication/source evidence')
+            failures.append(receipt)
+        elif state == 'processing_failed':
             if old_day == day:
-                completed = receipt
+                processing_failed = True
         else:
             raise Blocked('Incomplete or ambiguous run; operator inspection required')
-    if len(active) > 1:
-        raise Blocked('Multiple unfinished runs; operator inspection required')
-    return active[0] if active else completed
+    if len(active) > 1 or (active and completed):
+        raise Blocked('Multiple or conflicting unfinished runs; operator inspection required')
+    if active:
+        return active[0]  # Read-only resume takes priority; never launch collection.
+    if completed:
+        return completed
+    if processing_failed:
+        raise Blocked('Processing failure held; no automatic publication retry')
+    if failures:
+        stamps = []
+        for receipt in failures:
+            evidence = receipt.get('collection_failure')
+            if (not isinstance(evidence, dict) or evidence.get('retryable') is not True
+                    or evidence.get('timeout') is not False
+                    or type(evidence.get('returncode')) is not int or evidence['returncode'] == 0
+                    or _collector_diagnostic(_FAILURE_PREFIX + json.dumps({key: evidence.get(key)
+                        for key in ('version', 'category', 'stage', 'retryable')}).encode())['retryable'] is not True):
+                raise Blocked('Collection failure held; no allowlisted retry evidence')
+            stamps.append(_timestamp(receipt.get('collection_failed_at')))
+        if today >= 3:
+            raise Blocked('Collection attempt limit reached for operating day')
+        elapsed = (datetime.now(timezone.utc) - max(stamps)).total_seconds()
+        if elapsed < 600:
+            raise Blocked('Collection retry cooldown requires ten minutes')
+    return None
 
 
 def _publisher_child(source, receipt_file):
@@ -437,6 +555,7 @@ def run_daily(runtime_dir, workspace, *, expected_runtime_sha256=None,
                    'receipt_file': str(receipt_path), 'processing_complete': False,
                    'downstream_complete': False, 'created_at': datetime.now(timezone.utc).isoformat()}
         _save(receipt_path, receipt)
+        result = None
         try:
             for name, body in files.items():
                 target = snapshot / name
@@ -461,8 +580,14 @@ def run_daily(runtime_dir, workspace, *, expected_runtime_sha256=None,
             if len(raw) > 128 * 1024 * 1024:
                 raise ValueError('Source exceeds size limit')
             receipt['source_sha256'] = hashlib.sha256(gzip.compress(raw, mtime=0)).hexdigest()
-        except Exception:
+        except Exception as exc:
             receipt['state'] = 'collection_failed'
+            receipt['collection_failed_at'] = datetime.now(timezone.utc).isoformat()
+            marker = _collector_diagnostic(result.stderr if result is not None and result.returncode else b'')
+            receipt['collection_failure'] = dict(marker, **{
+                'returncode': result.returncode if result is not None else None,
+                'timeout': isinstance(exc, subprocess.TimeoutExpired),
+                'complete_checkpoints': _complete_checkpoints(folder / 'checkpoints')})
             _save(receipt_path, receipt)
             raise RuntimeError('Collection failed before publication; no publication attempted') from None
         # Persist BEFORE invoking any code that could PUT/POST.
