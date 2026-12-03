@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -109,6 +110,19 @@ class BrowserStateError(RuntimeError):
     """The selected window is not in a safe, usable county-search state."""
 
 
+class ReadinessError(BrowserStateError):
+    """Controlled readiness exhaustion, not an arbitrary browser exception."""
+
+    def __init__(self, category):
+        if category not in ('search_not_ready', 'date_readback_pending'):
+            raise ValueError('Unknown readiness category')
+        self.category = category
+        super().__init__(category)
+
+
+_STAGE = ContextVar('collector_stage', default='startup')
+
+
 class ResultsDocumentPending(BrowserStateError):
     """The validated county /results location has not exposed its document yet."""
 
@@ -132,6 +146,7 @@ class EdgeCountyBrowser:
         self.ui = self.client.CreateObject('{FF48DBA4-60EF-4201-AA87-54103EEF594E}',
                                           interface=self.types.IUIAutomation)
         self.hwnd = window_handle
+        self.owned_window = False
 
     @staticmethod
     def _items(array):
@@ -182,11 +197,21 @@ class EdgeCountyBrowser:
 
     def _wait_document(self, title, timeout=30, observe_focus=None):
         deadline = time.monotonic() + timeout
+        normal_search_root = False
         while time.monotonic() < deadline:
             if observe_focus:
                 observe_focus()
-            root, _ = self._root()
+            root, location = self._root()
+            _check_public_access(element.CurrentName for element in self._all(root, self.TEXT))
             doc = self._find(root, title, self.DOCUMENT)
+            normal_search_root = location in self.SEARCH_LOCATIONS
+            if not normal_search_root:
+                # Editing existing criteria can leave the authenticated results
+                # document visible briefly. Wait reads only, not another click.
+                results = self._find(root, self.RESULTS_TITLE, self.DOCUMENT)
+                if urlparse(location).path != '/results' or not results or doc:
+                    raise BrowserStateError('Expected the normal county Quick Search location')
+                self._auth(results)
             if doc:
                 self._auth(doc)
                 if observe_focus:
@@ -194,6 +219,8 @@ class EdgeCountyBrowser:
                 return doc
             # Waiting only; no interaction with a login/verification screen.
             time.sleep(0.5)
+        if normal_search_root and getattr(self, 'owned_window', False) and title == self.SEARCH_TITLE:
+            raise ReadinessError('search_not_ready')
         raise BrowserStateError('County search did not become ready')
 
     def search(self, start_date: str, end_date: str):
@@ -236,7 +263,9 @@ class EdgeCountyBrowser:
         self._wait_snapshot(search_location=search_location)
 
     def _read_search_values(self, expected):
-        root, _ = self._root()
+        root, location = self._root()
+        if location not in self.SEARCH_LOCATIONS:
+            raise BrowserStateError('Expected the normal county Quick Search location')
         doc = self._find(root, self.SEARCH_TITLE, self.DOCUMENT)
         if not doc:
             raise BrowserStateError('County search changed before date verification')
@@ -251,14 +280,18 @@ class EdgeCountyBrowser:
 
     def _wait_search_values(self, expected, timeout=5):
         deadline = time.monotonic() + timeout
+        last_read_verified = False
         while time.monotonic() < deadline:
             try:
                 doc, values = self._read_search_values(expected)
+                last_read_verified = True
                 if all(search_input_matches(name, values.get(name), value) for name, value in expected.items()):
                     return doc
             except self.com_errors:
-                pass
+                last_read_verified = False
             time.sleep(0.1)
+        if last_read_verified and getattr(self, 'owned_window', False):
+            raise ReadinessError('date_readback_pending')
         raise BrowserStateError('Date/search input read-back failed; search not submitted')
 
     def latest_published_date(self):
@@ -476,6 +509,7 @@ def open_signed_in_edge(allow_window_activation=False):
             if hwnd:
                 focus.hwnd = hwnd
                 browser = EdgeCountyBrowser(hwnd)
+                browser.owned_window = True
                 if allow_window_activation:
                     focus.activate_if_unchanged(ui)
                 browser._wait_document(browser.SEARCH_TITLE, observe_focus=focus.observe)
@@ -532,8 +566,13 @@ def load_window_checkpoint(directory, start_date, end_date, now_utc=None, includ
     return (window, captured) if include_capture_time else window
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+class _CollectorParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError('Invalid collector arguments')
+
+
+def _collect_main():
+    parser = _CollectorParser(description=__doc__)
     parser.add_argument('--window-handle', type=int, help='Use an existing county window; otherwise open a dedicated normal Edge window')
     parser.add_argument('--activate-window', action='store_true', help='Allow brief activation of a newly created collector window for initial rendering')
     parser.add_argument('--start-date', help='Explicit inclusive start date (strict YYYY-MM-DD); requires --end-date')
@@ -568,6 +607,7 @@ def main():
     browser = (EdgeCountyBrowser(args.window_handle) if args.window_handle is not None
                else open_signed_in_edge(args.activate_window))
     if args.latest_published:
+        _STAGE.set('certification')
         try:
             from scraper.local_source_bounds import resolve_local_source_bounds
         except ModuleNotFoundError:
@@ -585,8 +625,11 @@ def main():
                                         include_capture_time=True) if args.checkpoint_dir else None
         resumed = cached is not None
         if cached is None:
+            _STAGE.set('search')
             browser.search(cursor.isoformat(), window_end.isoformat())
+            _STAGE.set('pagination')
             result = collect_window(browser, cursor.isoformat(), window_end.isoformat())
+            _STAGE.set('finalization')
             captured = datetime.now(timezone.utc)
             if args.checkpoint_dir:
                 save_window_checkpoint(args.checkpoint_dir, result, now_utc=captured)
@@ -597,6 +640,7 @@ def main():
         print(json.dumps({'window': f'{cursor}/{window_end}', 'source_total': result['source_total'],
                           'pages': result['pages'], 'complete': result['source_complete'], 'resumed': resumed}), flush=True)
         cursor = window_end + timedelta(days=1)
+    _STAGE.set('finalization')
     records = [record for window in windows for record in window['records']]
     if len({r['source_record_id'] for r in records}) != len(records):
         raise BrowserStateError('Duplicate source identities across windows; export refused')
@@ -615,5 +659,20 @@ def main():
     print(json.dumps({'source_complete': True, 'source_total': len(records), 'windows': len(windows)}))
 
 
+def main():
+    token = _STAGE.set('startup')
+    try:
+        _collect_main()
+        return 0
+    except Exception as exc:
+        category = exc.category if type(exc) is ReadinessError else 'unknown'
+        print('COUNTY_COLLECTOR_FAILURE ' + json.dumps(dict(
+            version=1, category=category, stage=_STAGE.get(),
+            retryable=type(exc) is ReadinessError)), file=sys.stderr, flush=True)
+        return 1
+    finally:
+        _STAGE.reset(token)
+
+
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

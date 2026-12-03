@@ -81,6 +81,16 @@ class DurableRunnerTests(unittest.TestCase):
             (self.package / (name + '.py')).write_text('# offline reviewed fixture\n')
         self.workspace = self.root / 'private'
         self.digest = self.workflow_runner.runtime_sha256(self.workflow_runtime)
+        from datetime import datetime, timezone
+        self.now = datetime(2026, 12, 2, 12, tzinfo=timezone.utc)
+        owner = self
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return owner.now.astimezone(tz)
+        clock = patch.object(self.workflow_runner, 'datetime', Clock)
+        clock.start()
+        self.addCleanup(clock.stop)
         self.calls = []
         self.raw = b'{"offline_fixture":true,"captured_at":"UNCHANGED"}\n'
         monitor = patch.object(self.workflow_runner, '_monitor', side_effect=lambda path, receipt: receipt)
@@ -165,13 +175,21 @@ class DurableRunnerTests(unittest.TestCase):
         with patch.object(self.workflow_runner.subprocess, 'run', side_effect=execute):
             self.assertEqual(self.workflow_run_daily()['state'], 'dispatch_accepted')
 
-    def test_failed_collector_never_publishes_and_same_day_is_noop(self):
+    def test_failed_collector_never_publishes_and_same_day_is_held(self):
         import subprocess
         with patch.object(self.workflow_runner.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1, b'', b'SECRET ROW')) as child:
             with self.assertRaisesRegex(RuntimeError, 'before publication'):
                 self.workflow_run_daily()
-            self.assertTrue(self.workflow_run_daily()['noop'])
+            with self.assertRaises(self.workflow_runner.Blocked):
+                self.workflow_run_daily()
             self.assertEqual(child.call_count, 1)
+        evidence = self.receipts()[0]['collection_failure']
+        self.assertEqual(evidence['returncode'], 1)
+        self.assertIs(evidence['timeout'], False)
+        self.assertEqual(evidence['category'], 'unknown')
+        self.assertIs(evidence['retryable'], False)
+        self.assertEqual(evidence['complete_checkpoints'], 0)
+        self.assertNotIn('SECRET', json.dumps(self.receipts()))
         self.assertEqual([r['state'] for r in self.receipts()], ['collection_failed'])
         self.assertFalse((self.workspace / 'daily.lock').exists())
         for log in (self.workspace / 'runs').glob('*/status.log'):
@@ -179,11 +197,207 @@ class DurableRunnerTests(unittest.TestCase):
 
     def test_collection_timeout_never_publishes(self):
         import subprocess
-        with patch.object(self.workflow_runner.subprocess, 'run', side_effect=subprocess.TimeoutExpired('collector', 1)) as child:
+        marker = b'COUNTY_COLLECTOR_FAILURE {"version":1,"category":"search_not_ready","stage":"startup","retryable":true}'
+        with patch.object(self.workflow_runner.subprocess, 'run', side_effect=subprocess.TimeoutExpired('collector', 1, stderr=marker)) as child:
             with self.assertRaises(RuntimeError):
+                self.workflow_run_daily()
+            from datetime import timedelta
+            self.now += timedelta(minutes=20)
+            with self.assertRaises(self.workflow_runner.Blocked):
                 self.workflow_run_daily()
         self.assertEqual(child.call_count, 1)
         self.assertEqual(self.receipts()[0]['state'], 'collection_failed')
+        self.assertTrue(self.receipts()[0]['collection_failure']['timeout'])
+        self.assertFalse(self.receipts()[0]['collection_failure']['retryable'])
+        self.assertIsNone(self.receipts()[0]['collection_failure']['returncode'])
+
+    def test_real_retryable_child_cools_down_then_fresh_success_and_next_day(self):
+        # OFFLINE fixtures only: real subprocesses, no browser or remote calls.
+        from datetime import timedelta
+        repo = Path(__file__).resolve().parents[1]
+        (self.package / 'local_daily_runner.py').write_bytes((repo / 'scraper/local_daily_runner.py').read_bytes())
+        control = self.root / 'fixture-control'
+        control.write_text('fail')
+        calls = self.root / 'fixture-collection-calls'
+        (self.package / 'local_edge_collector.py').write_text(
+            'import sys,json,argparse\nfrom pathlib import Path\n'
+            f'control=Path({str(control)!r}); calls=Path({str(calls)!r})\n'
+            'with calls.open("a") as f: f.write("collect\\n")\n'
+            'if control.read_text()=="fail":\n'
+            ' print("SECRET PERSON https://private.invalid",file=sys.stderr)\n'
+            ' print(\'COUNTY_COLLECTOR_FAILURE {"version":1,"category":"search_not_ready","stage":"startup","retryable":true}\',file=sys.stderr)\n'
+            ' sys.exit(7)\n'
+            'p=argparse.ArgumentParser();p.add_argument("--output");a,_=p.parse_known_args()\n'
+            'Path(a.output).write_text(\'{"offline_fixture":true}\')\n')
+        (self.package / 'local_source_handoff.py').write_text('''
+import gzip,hashlib
+from pathlib import Path
+def publish_source(source, *, progress):
+    progress(dict(state='dispatch_accepted',source_commit='a'*40,source_blob_sha='b'*40,
+                  dispatch_started_at='2026-12-02T12:00:00Z'))
+    return hashlib.sha256(gzip.compress(Path(source).read_bytes(),mtime=0)).hexdigest()
+''')
+        self.digest = self.workflow_runner.runtime_sha256(self.workflow_runtime)
+        with self.assertRaisesRegex(RuntimeError, 'before publication'):
+            self.workflow_run_daily()
+        failed = next((self.workspace / 'runs').glob('*/receipt.json'))
+        preserved = (failed.read_bytes(), failed.stat().st_mtime_ns)
+        self.assertEqual(self.receipts()[0]['collection_failure']['returncode'], 7)
+        self.assertEqual(self.receipts()[0]['collection_failure']['category'], 'search_not_ready')
+        self.assertNotIn('SECRET', failed.read_text())
+        self.now += timedelta(seconds=599)
+        with self.assertRaisesRegex(self.workflow_runner.Blocked, 'cooldown'):
+            self.workflow_run_daily()
+        self.assertEqual(calls.read_text().splitlines(), ['collect'])
+        self.now += timedelta(seconds=1)
+        control.write_text('success')
+        def complete(path, receipt):
+            receipt.update(state='completed', processing_complete=True, downstream_complete=True)
+            self.workflow_runner._save(path, receipt)
+            return receipt
+        with patch.object(self.workflow_runner, '_monitor', side_effect=complete):
+            success = self.workflow_run_daily()
+            self.assertEqual(success['state'], 'completed')
+            self.assertNotEqual(Path(success['receipt_file']), failed)
+            self.assertTrue(self.workflow_run_daily()['noop'])
+            self.assertEqual(calls.read_text().splitlines(), ['collect', 'collect'])
+            self.now += timedelta(days=1)
+            result = self.workflow_runner.run_daily(self.workflow_runtime, self.workspace,
+                expected_runtime_sha256=self.digest, local_day='2026-12-03')
+            self.assertEqual(result['state'], 'completed')
+        self.assertEqual(len(calls.read_text().splitlines()), 3)
+        self.assertEqual((failed.read_bytes(), failed.stat().st_mtime_ns), preserved)
+
+    def test_retry_limit_counts_all_same_day_attempts_not_uuid_order(self):
+        from datetime import timedelta
+        import subprocess
+        marker = b'COUNTY_COLLECTOR_FAILURE {"version":1,"category":"date_readback_pending","stage":"search","retryable":true}\n'
+        with patch.object(self.workflow_runner.subprocess, 'run', return_value=subprocess.CompletedProcess([], 9, b'', marker)) as child:
+            for attempt in range(3):
+                with self.assertRaisesRegex(RuntimeError, 'before publication'):
+                    self.workflow_run_daily()
+                self.now += timedelta(minutes=10)
+            with self.assertRaisesRegex(self.workflow_runner.Blocked, 'attempt limit'):
+                self.workflow_run_daily()
+        self.assertEqual(child.call_count, 3)
+        self.assertEqual(len(self.receipts()), 3)
+
+    def test_unknown_legacy_and_security_failures_stay_held(self):
+        from datetime import timedelta
+        import subprocess
+        for stderr in (b'Access denied', b'', b'COUNTY_COLLECTOR_FAILURE {"version":1,"category":"security_denial","stage":"startup","retryable":true}'):
+            with self.subTest(stderr=stderr):
+                self.workspace = self.root / ('private-' + str(len(list(self.root.iterdir()))))
+                with patch.object(self.workflow_runner.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1, b'', stderr)) as child:
+                    with self.assertRaisesRegex(RuntimeError, 'before publication'):
+                        self.workflow_run_daily()
+                    self.now += timedelta(minutes=20)
+                    with self.assertRaises(self.workflow_runner.Blocked):
+                        self.workflow_run_daily()
+                self.assertEqual(child.call_count, 1)
+        self.workspace = self.root / 'legacy'
+        self.seed('collection_failed', day='2026-12-02')
+        with patch.object(self.workflow_runner.subprocess, 'run') as child:
+            with self.assertRaises(self.workflow_runner.Blocked):
+                self.workflow_run_daily()
+        child.assert_not_called()
+
+    def test_publication_evidence_on_failed_receipt_always_blocks_recollection(self):
+        evidence = dict(version=1, category='search_not_ready', stage='startup', retryable=True,
+                        returncode=1, timeout=False, complete_checkpoints=0)
+        for field in ('source_sha256', 'publish_started_at', 'dispatch_response', 'source_commit', 'processing_run_id'):
+            with self.subTest(field=field):
+                self.workspace = self.root / ('mutation-' + field)
+                self.seed('collection_failed', day='2026-12-02', collection_failure=evidence,
+                          collection_failed_at='2026-12-02T11:00:00Z', **{field: None})
+                with patch.object(self.workflow_runner.subprocess, 'run') as child:
+                    with self.assertRaises(self.workflow_runner.Blocked):
+                        self.workflow_run_daily()
+                child.assert_not_called()
+        for filename in ('source.json', 'source.json.partial', 'status.log'):
+            with self.subTest(filename=filename):
+                self.workspace = self.root / ('file-' + filename)
+                self.seed('collection_failed', day='2026-12-02', collection_failure=evidence,
+                          collection_failed_at='2026-12-02T11:00:00Z')
+                folder = next((self.workspace / 'runs').iterdir())
+                (folder / filename).write_text('2026-12-02T11:00:00Z publish_started\n')
+                with patch.object(self.workflow_runner.subprocess, 'run') as child:
+                    with self.assertRaises(self.workflow_runner.Blocked):
+                        self.workflow_run_daily()
+                child.assert_not_called()
+
+    def test_complete_checkpoint_count_is_retained_without_private_rows(self):
+        from scraper import local_edge_collector as native
+        import subprocess
+        def failure(args, **kwargs):
+            directory = Path(args[args.index('--checkpoint-dir') + 1])
+            native.save_window_checkpoint(directory, dict(start_date='2026-11-24', end_date='2026-11-30',
+                source_total=0, pages=1, source_complete=True, records=[]), now_utc=self.now)
+            (directory / '2026-12-01_2026-12-01.json').write_text('SECRET BROKEN ROW')
+            return subprocess.CompletedProcess(args, 1, b'', b'SECRET EXCEPTION')
+        with patch.object(self.workflow_runner.subprocess, 'run', side_effect=failure):
+            with self.assertRaisesRegex(RuntimeError, 'before publication'):
+                self.workflow_run_daily()
+        self.assertEqual(self.receipts()[0]['collection_failure']['complete_checkpoints'], 1)
+        self.assertNotIn('SECRET', json.dumps(self.receipts()))
+
+    def test_cooldown_is_not_bypassed_at_operating_day_boundary(self):
+        evidence = dict(version=1, category='search_not_ready', stage='startup', retryable=True,
+                        returncode=1, timeout=False, complete_checkpoints=0)
+        self.seed('collection_failed', day='2026-12-01', collection_failure=evidence,
+                  collection_failed_at='2026-12-02T11:59:00Z')
+        with patch.object(self.workflow_runner.subprocess, 'run', side_effect=self.execute) as child:
+            with self.assertRaisesRegex(self.workflow_runner.Blocked, 'cooldown'):
+                self.workflow_run_daily()
+        child.assert_not_called()
+
+    def test_prior_day_unknown_failure_is_not_permission_to_retry(self):
+        self.seed('collection_failed', day='2026-12-01')
+        with patch.object(self.workflow_runner.subprocess, 'run', side_effect=self.execute) as child:
+            with self.assertRaises(self.workflow_runner.Blocked):
+                self.workflow_run_daily()
+        child.assert_not_called()
+
+    def test_retryable_failure_cannot_override_known_accepted_or_multiple_active_runs(self):
+        evidence = dict(version=1, category='search_not_ready', stage='startup', retryable=True,
+                        returncode=1, timeout=False, complete_checkpoints=0)
+        self.seed('collection_failed', day='2026-12-02', collection_failure=evidence,
+                  collection_failed_at='2026-12-02T11:00:00Z')
+        identity = dict(source_commit='a' * 40, source_blob_sha='b' * 40, source_sha256='c' * 64,
+                        dispatch_started_at='2026-12-02T11:01:00Z')
+        self.seed('dispatch_accepted', day='2026-12-02', **identity)
+        with patch.object(self.workflow_runner.subprocess, 'run') as child:
+            self.assertEqual(self.workflow_run_daily()['state'], 'dispatch_accepted')
+            self.seed('monitoring', day='2026-12-02', **identity)
+            with self.assertRaises(self.workflow_runner.Blocked):
+                self.workflow_run_daily()
+        child.assert_not_called()
+
+    def test_completed_receipt_dominates_terminal_failed_receipts_in_any_order(self):
+        import itertools
+        for states in itertools.permutations(('collection_failed', 'processing_failed', 'completed')):
+            with self.subTest(states=states):
+                self.workspace = self.root / ('order-' + '-'.join(states))
+                for state in states:
+                    self.seed(state, day='2026-12-02', **(dict(processing_complete=True, downstream_complete=True) if state == 'completed' else {}))
+                with patch.object(self.workflow_runner.subprocess, 'run') as child:
+                    self.assertTrue(self.workflow_run_daily()['noop'])
+                child.assert_not_called()
+
+    def test_diagnostic_parser_rejects_unsafe_or_ambiguous_markers(self):
+        runner = self.workflow_runner
+        good = dict(version=1, category='search_not_ready', stage='startup', retryable=True)
+        for document in (dict(good, version=True), dict(good, version=2), dict(good, stage='pagination'),
+                         dict(good, retryable=1), dict(good, category='SECRET PERSON'),
+                         dict(good, error='SECRET'), dict(good, category=['search_not_ready'])):
+            with self.subTest(document=document):
+                result = runner._collector_diagnostic(runner._FAILURE_PREFIX + json.dumps(document).encode())
+                self.assertFalse(result['retryable'])
+                self.assertNotIn('SECRET', json.dumps(result))
+        raw = runner._FAILURE_PREFIX + json.dumps(good).encode()
+        for invalid in (raw + b'\n' + raw, raw + b'x' * 300, b'x' * 65537,
+                        runner._FAILURE_PREFIX + b'{"version":1,"version":1,"category":"search_not_ready","stage":"startup","retryable":true}'):
+            self.assertFalse(runner._collector_diagnostic(invalid)['retryable'])
 
     def test_wrong_publisher_hash_is_ambiguous_and_cannot_retry(self):
         import subprocess
@@ -462,7 +676,8 @@ class CompletionTests(unittest.TestCase):
         folder = runs / 'failed'
         folder.mkdir(parents=True)
         (folder / 'receipt.json').write_text(json.dumps(result))
-        self.assertEqual(self.r._guard_receipts(runs, '2026-12-02')['state'], 'processing_failed')
+        with self.assertRaises(self.r.Blocked):
+            self.r._guard_receipts(runs, '2026-12-02')
         self.assertIsNone(self.r._guard_receipts(runs, '2026-12-03'))
 
     def test_listing_filters_wrong_event_branch_workflow_time_and_blob(self):

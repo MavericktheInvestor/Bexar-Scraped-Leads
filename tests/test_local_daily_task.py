@@ -63,7 +63,11 @@ class TaskXmlTests(unittest.TestCase):
                 '--runtime-sha256', options['runtime_sha256'], '--workspace', options['workspace'],
                 '--deps-dir', options['deps_dir'], '--activate-window']
         self.assertEqual(text('Actions/Exec/Arguments'), list2cmdline(args))
-        self.assertIsNone(root.find('.//t:RestartOnFailure', ns))
+        restart = root.find('t:Settings/t:RestartOnFailure', ns)
+        self.assertIsNotNone(restart, 'Recoverable failures need a bounded native catch-up trigger')
+        assert restart is not None
+        self.assertEqual(restart.findtext('t:Interval', namespaces=ns), 'PT10M')
+        self.assertEqual(restart.findtext('t:Count', namespaces=ns), '2')
         self.assertNotIn('Password', ET.tostring(root, encoding='unicode'))
 
     def test_xml_rejects_unsafe_inputs_without_filesystem_access(self):

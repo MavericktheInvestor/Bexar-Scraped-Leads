@@ -22,6 +22,125 @@ class Node:
 
 
 class NativeCacheTests(unittest.TestCase):
+    def test_terminal_failure_marker_is_controlled_and_never_contains_exception_text(self):
+        import contextlib
+        import io
+        import json
+        from unittest.mock import patch
+        self.assertTrue(hasattr(native, '_collect_main'))
+        for error, category, retryable in (
+                (native.ReadinessError('search_not_ready'), 'search_not_ready', True),
+                (native.BrowserStateError('Access denied SECRET PERSON https://private.invalid'), 'unknown', False),
+                (ValueError('SECRET ROW'), 'unknown', False)):
+            err = io.StringIO()
+            with patch.object(native, '_collect_main', side_effect=error), contextlib.redirect_stderr(err):
+                self.assertEqual(native.main(), 1)
+            marker = json.loads(err.getvalue().removeprefix('COUNTY_COLLECTOR_FAILURE '))
+            self.assertEqual(marker, dict(version=1, category=category, stage='startup', retryable=retryable))
+            self.assertNotIn('SECRET', err.getvalue())
+
+    def test_terminal_marker_tracks_each_real_collection_stage_without_raw_errors(self):
+        import contextlib
+        import io
+        import json
+        import tempfile
+        from pathlib import Path
+        from datetime import datetime, timezone
+        from unittest.mock import Mock, patch
+        from scraper import local_county_source
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 12, 2, 12, tzinfo=timezone.utc)
+        for stage in ('startup', 'certification', 'search', 'pagination', 'finalization'):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as tmp:
+                browser = Mock(hwnd=123)
+                browser.latest_published_date.return_value = '2026-11-30'
+                error = ValueError('SECRET ROW https://private.invalid')
+                if stage == 'certification':
+                    browser.latest_published_date.side_effect = error
+                if stage == 'search':
+                    browser.search.side_effect = error
+                def collect(browser, start, end):
+                    if stage == 'pagination':
+                        raise error
+                    return dict(start_date=start, end_date=end, source_total=0, pages=1,
+                                source_complete=True, records=[])
+                out, err = io.StringIO(), io.StringIO()
+                with patch.object(native.sys, 'argv', ['collector', '--latest-published', '--output', str(Path(tmp) / 'source.json')]), \
+                        patch.object(native, 'datetime', Clock), \
+                        patch.object(native, 'open_signed_in_edge', side_effect=error if stage == 'startup' else None, return_value=browser), \
+                        patch.object(local_county_source, 'collect_window', side_effect=collect), \
+                        patch.object(native, '_source_loader', side_effect=error), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    self.assertEqual(native.main(), 1)
+                marker = json.loads(err.getvalue().removeprefix('COUNTY_COLLECTOR_FAILURE '))
+                self.assertEqual(marker, dict(version=1, category='unknown', stage=stage, retryable=False))
+                self.assertNotIn('SECRET', err.getvalue())
+                self.assertFalse((Path(tmp) / 'source.json').exists())
+
+    def test_search_readiness_timeout_requires_owned_normal_route_and_checks_denial(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        for owned, url, text, retryable in (
+                (True, native.EdgeCountyBrowser.SEARCH_LOCATIONS[0], '', True),
+                (False, native.EdgeCountyBrowser.SEARCH_LOCATIONS[0], '', False),
+                (True, 'https://bexar.tx.publicsearch.us/other', '', False),
+                (True, native.EdgeCountyBrowser.SEARCH_LOCATIONS[0], 'Access denied', False)):
+            with self.subTest(owned=owned, url=url, text=text):
+                browser = native.EdgeCountyBrowser.__new__(native.EdgeCountyBrowser)
+                browser.owned_window = owned
+                browser._root = Mock(return_value=(object(), url))
+                browser._find = Mock(return_value=None)
+                browser._all = Mock(return_value=[SimpleNamespace(CurrentName=text)])
+                with patch.object(native.time, 'monotonic', side_effect=[0, 0, 31]), patch.object(native.time, 'sleep'):
+                    with self.assertRaises(native.BrowserStateError) as failure:
+                        browser._wait_document(browser.SEARCH_TITLE)
+                self.assertEqual(isinstance(failure.exception, native.ReadinessError), retryable)
+
+    def test_wait_document_can_observe_authenticated_results_before_quick_search_arrives(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        browser = native.EdgeCountyBrowser.__new__(native.EdgeCountyBrowser)
+        browser.owned_window = True
+        root, doc = object(), object()
+        browser._root = Mock(side_effect=[(root, 'https://bexar.tx.publicsearch.us/results'),
+                                         (root, browser.SEARCH_LOCATIONS[0])])
+        browser._all = Mock(return_value=[])
+        browser._find = Mock(side_effect=[None, doc, doc])
+        browser._auth = Mock()
+        with patch.object(native.time, 'monotonic', side_effect=[0, 0, 1]), patch.object(native.time, 'sleep'):
+            self.assertIs(browser._wait_document(browser.SEARCH_TITLE), doc)
+        self.assertEqual(browser._auth.call_count, 2)
+
+    def test_search_readiness_without_any_verified_root_is_not_retryable(self):
+        from unittest.mock import Mock, patch
+        browser = native.EdgeCountyBrowser.__new__(native.EdgeCountyBrowser)
+        browser.owned_window = True
+        browser._root = Mock()
+        with patch.object(native.time, 'monotonic', side_effect=[0, 31]):
+            with self.assertRaises(native.BrowserStateError) as failure:
+                browser._wait_document(browser.SEARCH_TITLE)
+        self.assertNotIsInstance(failure.exception, native.ReadinessError)
+        browser._root.assert_not_called()
+
+    def test_date_readback_timeout_is_retryable_only_after_owned_normal_read(self):
+        from unittest.mock import Mock, patch
+        for owned, readable in ((True, True), (False, True), (True, False)):
+            with self.subTest(owned=owned, readable=readable):
+                browser = native.EdgeCountyBrowser.__new__(native.EdgeCountyBrowser)
+                browser.owned_window = owned
+                class COMFailure(Exception):
+                    pass
+                browser.com_errors = (COMFailure,)
+                browser._read_search_values = Mock(return_value=(object(), {'Ending Recorded Date': '11/24/2026'}))
+                if not readable:
+                    browser._read_search_values.side_effect = COMFailure()
+                with patch.object(native.time, 'monotonic', side_effect=[0, 0, 6]), patch.object(native.time, 'sleep'):
+                    with self.assertRaises(native.BrowserStateError) as failure:
+                        browser._wait_search_values({'Ending Recorded Date': '11/25/2026'})
+                self.assertEqual(isinstance(failure.exception, native.ReadinessError), owned and readable)
+
     def test_normal_public_guest_or_signed_in_header_is_allowed_without_login(self):
         """NOT LIVE: ordinary guest header is not a login-required message."""
         from types import SimpleNamespace
@@ -575,7 +694,7 @@ class PublishedCLITests(unittest.TestCase):
                         patch.object(native, 'EdgeCountyBrowser', return_value=browser), patch('builtins.print'), \
                         patch.object(local_county_source, 'collect_window', side_effect=collect):
                     try:
-                        native.main()
+                        native._collect_main()
                     except SystemExit:
                         self.fail('Latest-published CLI must resolve certified bounds without explicit start/end')
                 browser.latest_published_date.assert_called_once_with()
@@ -619,7 +738,7 @@ class PublishedCLITests(unittest.TestCase):
             with patch.object(native.sys, 'argv', argv), patch.object(native, 'datetime', Clock), \
                     patch.object(native, 'EdgeCountyBrowser', return_value=browser), patch('builtins.print'), \
                     patch.object(local_county_source, 'collect_window', return_value=result):
-                native.main()
+                native._collect_main()
             browser.latest_published_date.assert_not_called()
             browser.search.assert_called_once_with('2026-11-25', '2026-11-25')
             data = json.loads(output.read_bytes())
@@ -644,7 +763,7 @@ class PublishedCLITests(unittest.TestCase):
                         patch.object(native, 'EdgeCountyBrowser', side_effect=AssertionError('Invalid arguments reached UI')) as existing, \
                         patch.object(native, 'open_signed_in_edge', side_effect=AssertionError('Invalid arguments reached UI')) as launch, patch('sys.stderr', new_callable=io.StringIO):
                     with self.assertRaises((ValueError, SystemExit)):
-                        native.main()
+                        native._collect_main()
                     existing.assert_not_called()
                     launch.assert_not_called()
                 self.assertFalse(output.exists())
@@ -659,9 +778,8 @@ class PublishedCLITests(unittest.TestCase):
                     patch.object(native, 'EdgeCountyBrowser', side_effect=AssertionError('Reached constructor')) as existing, \
                     patch.object(native, 'open_signed_in_edge', side_effect=AssertionError('Reached launch')) as launch, \
                     patch('sys.stderr', new_callable=io.StringIO):
-                with self.assertRaises(SystemExit) as error:
-                    native.main()
-                self.assertEqual(error.exception.code, 2)
+                with self.assertRaisesRegex(ValueError, 'Invalid collector arguments'):
+                    native._collect_main()
                 existing.assert_not_called()
                 launch.assert_not_called()
 
@@ -676,7 +794,7 @@ class PublishedCLITests(unittest.TestCase):
                     patch.object(native, 'EdgeCountyBrowser', side_effect=SelectedBrowser) as existing, \
                     patch.object(native, 'open_signed_in_edge', side_effect=SelectedBrowser) as launch:
                 with self.assertRaises(SelectedBrowser):
-                    native.main()
+                    native._collect_main()
                 if use_existing:
                     existing.assert_called_once_with(123)
                     launch.assert_not_called()
@@ -706,7 +824,7 @@ class PublishedCLITests(unittest.TestCase):
                         patch.object(native, 'datetime', Clock), patch('builtins.print'), \
                         patch.object(native, 'EdgeCountyBrowser', return_value=browser):
                     with self.assertRaises((ValueError, native.BrowserStateError)):
-                        native.main()
+                        native._collect_main()
                 browser.search.assert_not_called()
                 self.assertFalse(output.exists())
 
@@ -856,10 +974,10 @@ class NativeFreshnessTests(unittest.TestCase):
                         patch.object(local_county_source, 'collect_window', side_effect=collect), patch('builtins.print'):
                     if expires:
                         with self.assertRaisesRegex(ValueError, 'stale'):
-                            native.main()
+                            native._collect_main()
                         self.assertFalse(output.exists())
                     else:
-                        native.main()
+                        native._collect_main()
                         body = output.read_bytes()
                         self.assertEqual(json.loads(body)['captured_at'], captured.isoformat())
                         self.assertEqual(json.loads(body)['collection_method'], 'windows-browser-uia')
