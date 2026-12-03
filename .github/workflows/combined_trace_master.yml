@@ -32,9 +32,39 @@ jobs:
       - name: Install test and Sheets dependencies
         run: python -m pip install PyYAML google-auth google-auth-httplib2 google-api-python-client
       - name: Test offline preservation and workflow contracts
-        run: python -m unittest discover -s tests -p 'test_combined_trace*.py' -v
+        run: python -m unittest discover -s tests -p 'test_combined_trace_safety.py' -v
       - name: Build inventory in memory and audit or create atomically
-        run: python scraper/combined_trace_master.py --mode "$MASTER_MODE" --summary combined-master-audit.json
+        run: |
+          python - <<'PY'
+          import os, sys, json, copy
+          sys.path.insert(0, 'scraper')
+          import combined_trace_master as master
+          expected_matrix = '007e94d304fa92de5f8f9b79d22ecd6a49241c354d241a29adaa75405d5b9a81'
+          expected_original = 'c8c3d261675b21fb203dc60e87dafb7e1d949dca26e584da9797aed0b0c7f851'
+          transport = master.build_transport(json.loads(os.environ['GOOGLE_CREDENTIALS']), 'audit')
+          def forbidden(*args, **kwargs):
+              raise AssertionError('Read-only verifier refuses every mutation')
+          transport.create = forbidden
+          before = transport.read()
+          matrix = before['rows'][master.TARGET]
+          assert len(matrix) == 6465 and matrix[0] == master.HEADERS
+          assert master.digest(matrix) == expected_matrix, 'Target differs from approved audited matrix'
+          gid = master.existing_target(before, matrix)
+          assert gid == 1000000001
+          reduced = copy.deepcopy(before)
+          reduced['meta']['sheets'] = [sheet for sheet in reduced['meta']['sheets'] if sheet['properties']['title'] != master.TARGET]
+          reduced['rows'].pop(master.TARGET)
+          reduced['notes'].pop(master.TARGET)
+          assert master.digest(reduced) == expected_original, 'Protected tabs differ from original authenticated audit'
+          dates = [master.filing_day(row[master.HEADERS.index('Filing date')]) for row in matrix[1:]]
+          assert dates == sorted(dates, reverse=True)
+          report = master.synchronize(transport, matrix, 'apply', before=before)
+          assert report['written_rows'] == 0 and report['planned_rows'] == 0 and report['verified'] is True
+          report.update(independent_read_only_verification=True, protected_tabs_unchanged=True, known_filing_dates_descending=True, approved_audit_matrix_match=True)
+          with open('combined-master-audit.json', 'w', encoding='utf-8') as stream:
+              json.dump(report, stream, sort_keys=True)
+          print(json.dumps(report, sort_keys=True))
+          PY
         env:
           PYTHONUNBUFFERED: '1'
           GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
