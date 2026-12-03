@@ -226,11 +226,142 @@ class HistoryTests(unittest.TestCase):
         self.assertTrue(all('provenance unverified' in r[m.HEADERS.index('Trace status')] for r in matrix[1:]))
 
 
+class CRMRateLimitTests(unittest.TestCase):
+    class Clock:
+        def __init__(self):
+            import threading
+            self.now = 0.0
+            self.sleeps = []
+            self.lock = threading.Lock()
+
+        def monotonic(self):
+            with self.lock:
+                return self.now
+
+        def sleep(self, seconds):
+            with self.lock:
+                self.sleeps.append(seconds)
+                self.now += seconds
+
+    class Response:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def read(self): return b'{}'
+
+    def test_four_workers_share_pacing_across_all_read_paths(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from unittest.mock import patch
+        clock, starts, barrier = self.Clock(), [], Barrier(4)
+        class Opener:
+            def open(inner, request, **kwargs):
+                starts.append(clock.monotonic())
+                self.assertEqual(request.method, 'GET')
+                return self.Response()
+        urls = [m.API + '/contacts/?locationId=' + m.LOCATION + '&limit=100',
+                m.API + '/locations/' + m.LOCATION + '/customFields',
+                m.API + '/contacts/test/notes']
+        with patch('time.monotonic', clock.monotonic):
+            client = m.CRMClient({'GHL_API_KEY': 'NEVERLOG', 'GHL_LOCATION_ID': m.LOCATION},
+                                 opener=Opener(), sleep=clock.sleep)
+            def worker(_):
+                barrier.wait(timeout=5)
+                return [client.get(url) for url in urls]
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(worker, range(4)))
+        self.assertEqual(results, [[{}, {}, {}]] * 4)
+        self.assertEqual(len(starts), 12)
+        self.assertEqual(sorted(starts), [i * 0.125 for i in range(12)])
+
+    def test_429_cooldown_is_shared_by_four_workers_and_retries(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier, Event
+        from email.message import Message
+        from urllib.error import HTTPError
+        for header, minimum in [(None, 11), ('PRIVATE', 11), ('-1', 11),
+                                ('nan', 11), ('inf', 11), ('12.5', 12.5), ('0', 0.125)]:
+            with self.subTest(header=header):
+                clock, starts, barrier = self.Clock(), [], Barrier(4)
+                other_dispatched = Event()
+                case = self
+                class RateLimited(HTTPError):
+                    def close(inner):
+                        # Keep the rate-limited worker out of its retry until a
+                        # different worker has dispatched through the cooldown.
+                        case.assertTrue(other_dispatched.wait(timeout=5))
+                        super().close()
+                class Opener:
+                    def open(inner, request, **kwargs):
+                        starts.append(clock.monotonic())
+                        if len(starts) == 1:
+                            headers = Message()
+                            if header is not None:
+                                headers['Retry-After'] = header
+                            raise RateLimited(request.full_url, 429, 'PRIVATE', headers, None)
+                        other_dispatched.set()
+                        return self.Response()
+                client = m.CRMClient({'GHL_API_KEY': 'NEVERLOG', 'GHL_LOCATION_ID': m.LOCATION},
+                                     opener=Opener(), sleep=clock.sleep, clock=clock.monotonic)
+                def worker(_):
+                    barrier.wait(timeout=5)
+                    return client.get(m.API + '/contacts/test/notes')
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    self.assertEqual(list(pool.map(worker, range(4))), [{}] * 4)
+                self.assertEqual(len(starts), 5)
+                self.assertEqual(starts[0], 0)
+                self.assertGreaterEqual(min(starts[1:]), minimum)
+                self.assertTrue(all(b - a >= 0.125 for a, b in zip(starts, starts[1:])))
+
+    def test_other_retryable_failures_keep_three_attempt_backoff(self):
+        from email.message import Message
+        from urllib.error import HTTPError, URLError
+        for failure in [500, 502, 503, 504, 'network', 'timeout']:
+            with self.subTest(failure=failure):
+                clock, starts = self.Clock(), []
+                class Opener:
+                    def open(inner, request, **kwargs):
+                        starts.append(clock.monotonic())
+                        if isinstance(failure, int):
+                            raise HTTPError(request.full_url, failure, 'PRIVATE', Message(), None)
+                        if failure == 'timeout':
+                            raise TimeoutError('PRIVATE')
+                        raise URLError('PRIVATE')
+                client = m.CRMClient({'GHL_API_KEY': 'NEVERLOG', 'GHL_LOCATION_ID': m.LOCATION},
+                                     opener=Opener(), sleep=clock.sleep, clock=clock.monotonic)
+                with self.assertRaises(m.MasterError) as caught:
+                    client.get(m.API + '/contacts/test/notes')
+                self.assertEqual(starts, [0, 1, 3])
+                self.assertEqual(clock.sleeps, [1, 2])
+                self.assertNotIn('PRIVATE', str(caught.exception))
+                self.assertNotIn('NEVERLOG', str(caught.exception))
+
+    def test_repeated_429_is_bounded_and_leaves_shared_cooldown(self):
+        from email.message import Message
+        from urllib.error import HTTPError
+        clock, starts = self.Clock(), []
+        headers = Message()
+        headers['Retry-After'] = '2.5'
+        class Opener:
+            def open(inner, request, **kwargs):
+                starts.append(clock.monotonic())
+                if len(starts) <= 3:
+                    raise HTTPError(request.full_url, 429, 'PRIVATE', headers, None)
+                return self.Response()
+        client = m.CRMClient({'GHL_API_KEY': 'NEVERLOG', 'GHL_LOCATION_ID': m.LOCATION},
+                             opener=Opener(), sleep=clock.sleep, clock=clock.monotonic)
+        with self.assertRaisesRegex(m.MasterError, '^CRM HTTP read failed \\(status=429; stage=notes\\)$'):
+            client.get(m.API + '/contacts/test/notes')
+        self.assertEqual(starts, [0, 2.5, 5])
+        self.assertEqual(client.get(m.API + '/contacts/?locationId=' + m.LOCATION + '&limit=100'), {})
+        self.assertEqual(starts, [0, 2.5, 5, 7.5])
+
+
 class EntrypointTests(unittest.TestCase):
     def test_read_only_client_retries_bounded_and_rejects_redirect_targets(self):
         self.assertTrue(hasattr(m, 'CRMClient'), 'Read-only client missing')
         from urllib.error import HTTPError
-        seen, sleeps = [], []
+        seen = []
+        clock = CRMRateLimitTests.Clock()
         class Response:
             def __enter__(self): return self
             def __exit__(self, *args): pass
@@ -241,11 +372,11 @@ class EntrypointTests(unittest.TestCase):
                 if len(seen) < 3: raise HTTPError(request.full_url, 429, 'PRIVATE', {}, None)
                 return Response()
         client = m.CRMClient({'GHL_API_KEY': 'NEVERLOG', 'GHL_LOCATION_ID': m.LOCATION},
-                             opener=Opener(), sleep=sleeps.append)
+                             opener=Opener(), sleep=clock.sleep, clock=clock.monotonic)
         url = m.API + '/locations/' + m.LOCATION + '/customFields'
         self.assertEqual(client.get(url), {'customFields': []})
         self.assertEqual(len(seen), 3)
-        self.assertEqual(sleeps, [1, 2])
+        self.assertEqual(clock.sleeps, [11, 11])
         self.assertTrue(all(r.method == 'GET' for r in seen))
         self.assertEqual(seen[0].get_header('Version'), '2021-07-28')
         self.assertEqual(seen[0].get_header('User-agent'), 'HermesCRMIntegration/1.0')
