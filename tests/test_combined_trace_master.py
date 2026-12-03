@@ -248,6 +248,7 @@ class EntrypointTests(unittest.TestCase):
         self.assertEqual(sleeps, [1, 2])
         self.assertTrue(all(r.method == 'GET' for r in seen))
         self.assertEqual(seen[0].get_header('Version'), '2021-07-28')
+        self.assertEqual(seen[0].get_header('User-agent'), 'HermesCRMIntegration/1.0')
         with self.assertRaises(m.MasterError): client.get('https://evil.invalid/contacts/')
         with self.assertRaises(m.MasterError): client.get(m.API + '/contacts/id/delete')
 

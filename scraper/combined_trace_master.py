@@ -454,7 +454,8 @@ class CRMClient:
                   or re.fullmatch(r'/contacts/[A-Za-z0-9]{1,64}/notes', parts.path)) or parts.query:
             raise MasterError('CRM read path not allowed')
         request = Request(url, method='GET', headers={'Authorization': 'Bearer ' + self.key,
-                          'Version': '2021-07-28', 'Accept': 'application/json'})
+                          'Version': '2021-07-28', 'Accept': 'application/json',
+                          'User-Agent': 'HermesCRMIntegration/1.0'})
         for attempt in range(3):
             try:
                 with self.opener.open(request, timeout=45) as response:
