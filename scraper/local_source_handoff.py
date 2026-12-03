@@ -174,8 +174,10 @@ def _utcnow():
 def _gh(args, payload=None, allow_missing=False):
     """Keep authentication in gh; never echo request bodies or CLI diagnostics."""
     import subprocess
+    import os
+    executable = 'C:/Program Files/GitHub CLI/gh.exe' if os.name == 'nt' else 'gh'
     try:
-        result = subprocess.run(['gh', *args], input=None if payload is None else json.dumps(payload).encode(),
+        result = subprocess.run([executable, *args], input=None if payload is None else json.dumps(payload).encode(),
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180, check=False)
     except (OSError, subprocess.TimeoutExpired):
         raise RuntimeError('GitHub CLI unavailable or timed out') from None
@@ -186,7 +188,7 @@ def _gh(args, payload=None, allow_missing=False):
     return result.stdout
 
 
-def publish_source(source_json, repo=REPOSITORY):
+def publish_source(source_json, repo=REPOSITORY, *, progress=None):
     """Explicit external-write operation: validate, publish fixed path, verify, dispatch."""
     import base64
     if repo != REPOSITORY:
@@ -230,7 +232,15 @@ def publish_source(source_json, repo=REPOSITORY):
     publish_now = _utcnow()
     resolve_local_source_bounds(end, lookback_days, now_utc=publish_now)
     _validate_capture_time(source['captured_at'], publish_now)
-    _gh(['api', '--hostname', 'github.com', endpoint, '--method', 'PUT', '--input', '-'], payload)
+    uploaded = _gh(['api', '--hostname', 'github.com', endpoint, '--method', 'PUT', '--input', '-'], payload)
+    if progress is not None:
+        try:
+            commit = json.loads(uploaded, object_pairs_hook=_unique_keys)['commit']['sha']
+            if not isinstance(commit, str) or not re.fullmatch('[0-9a-f]{40}', commit):
+                raise ValueError('Invalid commit')
+        except (ValueError, KeyError, TypeError):
+            raise RuntimeError('Upload commit unavailable; automatic dispatch disabled') from None
+        progress({'state': 'uploaded', 'source_commit': commit})
     # Keep gzip bytes out of gh's raw stdout transport: resolve the exact target,
     # then retrieve that immutable blob as JSON/base64 from the allowlisted repo.
     try:
@@ -266,16 +276,45 @@ def publish_source(source_json, repo=REPOSITORY):
             raise ValueError('Remote blob mismatch')
     except (ValueError, TypeError, KeyError, RecursionError):
         raise RuntimeError('Remote source verification failed; no dispatch performed') from None
+    if progress is not None:
+        progress({'state': 'source_verified', 'source_blob_sha': sha})
     # The workflow is pinned to the available index, not the UTC calendar date.
     dispatch_now = _utcnow()
     resolve_local_source_bounds(end, lookback_days, now_utc=dispatch_now)
     _validate_source(source, start, end, dispatch_now)
-    _gh(['api', '--hostname', 'github.com',
-         f'repos/{REPOSITORY}/actions/workflows/main.yml/dispatches',
-         '--method', 'POST', '--input', '-'],
-        {'ref': 'main', 'inputs': {'source_mode': 'local', 'local_source_sha256': digest,
-                                   'lookback_days': str(lookback_days), 'local_source_end_date': end}})
+    dispatch_payload = {'ref': 'main', 'inputs': {'source_mode': 'local', 'local_source_sha256': digest,
+                        'lookback_days': str(lookback_days), 'local_source_end_date': end}}
+    dispatch_args = ['api', '--hostname', 'github.com',
+                     f'repos/{REPOSITORY}/actions/workflows/main.yml/dispatches',
+                     '--method', 'POST', '--input', '-']
+    if progress is not None:
+        # Pin the older API contract that explicitly opts into run details.
+        dispatch_args += ['--header', 'X-GitHub-Api-Version: 2022-11-28']
+        dispatch_payload['return_run_details'] = True
+        # GitHub run creation timestamps have second precision.
+        progress({'state': 'dispatch_started', 'dispatch_started_at': dispatch_now.replace(microsecond=0).isoformat()})
+    dispatched = _gh(dispatch_args, dispatch_payload)
+    if progress is not None:
+        # Empty 204 is normal; never invent an ID from that response.
+        response = None
+        if dispatched and dispatched.strip():
+            try:
+                response = json.loads(dispatched, object_pairs_hook=_unique_keys, parse_constant=_reject_constant)
+                _validate_dispatch_response(response)
+            except (ValueError, TypeError, RecursionError):
+                raise RuntimeError('Dispatch response uncertain; inspect without retrying') from None
+        progress({'state': 'dispatch_accepted', 'dispatch_response': response})
     return digest
+
+
+def _validate_dispatch_response(response):
+    if not isinstance(response, dict) or set(response) != {'workflow_run_id', 'run_url', 'html_url'}:
+        raise ValueError('Unexpected dispatch response schema')
+    rid = response['workflow_run_id']
+    if (type(rid) is not int or rid <= 0
+            or response['run_url'] != f'https://api.github.com/repos/{REPOSITORY}/actions/runs/{rid}'
+            or response['html_url'] != f'https://github.com/{REPOSITORY}/actions/runs/{rid}'):
+        raise ValueError('Dispatch response identity mismatch')
 
 
 def main():

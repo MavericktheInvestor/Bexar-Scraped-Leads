@@ -35,6 +35,8 @@ concurrency:
 
 jobs:
   scrape:
+    # Local Task Scheduler owns collection only after its verified rollout gate.
+    if: github.event_name != 'schedule' || vars.COUNTY_LOCAL_COLLECTION_ENABLED != 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 90
 
@@ -65,7 +67,7 @@ jobs:
         run: python scraper/fetch.py
         env:
           PYTHONUNBUFFERED: "1"
-          LOOKBACK_DAYS: ${{ github.event.inputs.lookback_days || '90' }}
+          LOOKBACK_DAYS: ${{ github.event.inputs.lookback_days || '7' }}
           LOCAL_COUNTY_SOURCE: ${{ github.event.inputs.source_mode == 'local' && 'data/local_county_source.json.gz' || '' }}
           LOCAL_SOURCE_SHA256: ${{ github.event.inputs.local_source_sha256 || '' }}
           LOCAL_SOURCE_END_DATE: ${{ github.event.inputs.source_mode == 'local' && github.event.inputs.local_source_end_date || '' }}
