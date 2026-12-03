@@ -34,7 +34,25 @@ jobs:
       - name: Test offline preservation and workflow contracts
         run: python -m unittest discover -s tests -p 'test_combined_trace*.py' -v
       - name: Build inventory in memory and audit or create atomically
-        run: python scraper/combined_trace_master.py --mode "$MASTER_MODE" --summary combined-master-audit.json
+        run: |
+          python - <<'PY'
+          import sys, json, urllib.request, urllib.error
+          from urllib.parse import urlsplit
+          sys.path.insert(0, 'scraper')
+          import combined_trace_master as master
+          original = urllib.request.OpenerDirector.open
+          def observed(self, request, *args, **kwargs):
+              try:
+                  return original(self, request, *args, **kwargs)
+              except urllib.error.HTTPError as error:
+                  path = urlsplit(request.full_url).path
+                  stage = 'notes' if path.endswith('/notes') else 'other'
+                  print(json.dumps({'crm_http_diagnostic': True, 'stage': stage, 'status': error.code}), flush=True)
+                  raise
+          urllib.request.OpenerDirector.open = observed
+          sys.argv = ['scraper/combined_trace_master.py', '--mode', 'audit', '--summary', 'combined-master-audit.json']
+          __import__('runpy').run_path(sys.argv[0], run_name='__main__')
+          PY
         env:
           PYTHONUNBUFFERED: '1'
           GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
