@@ -40,6 +40,7 @@ jobs:
           GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
           GHL_API_KEY: ${{ secrets.GHL_API_KEY }}
           GHL_LOCATION_ID: ${{ secrets.GHL_LOCATION_ID }}
+          MASTER_LIST_FIELD_MAP: ${{ secrets.MASTER_LIST_FIELD_MAP }}
           MASTER_MODE: ${{ inputs.mode }}
       # This repository is public. Never upload raw contacts, payloads, notes,
       # properties or phone numbers. The one exact file below is counts/digests.
