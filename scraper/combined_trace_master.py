@@ -506,9 +506,31 @@ def main(argv=None, environ=None, transport_factory: Any=build_transport, client
     code = 1
     try:
         client = client_factory(env)
-        fields = client.get(API + '/locations/' + LOCATION + '/customFields').get('customFields')
+        if env.get('MASTER_LIST_FIELD_MAP'):
+            try:
+                schema = json.loads(env['MASTER_LIST_FIELD_MAP'])
+            except (ValueError, TypeError):
+                raise MasterError('Invalid MASTER_LIST_FIELD_MAP') from None
+            if (not isinstance(schema, dict) or schema.get('locationId') != LOCATION
+                    or not isinstance(schema.get('fields'), list) or not schema['fields']):
+                raise MasterError('Invalid MASTER_LIST_FIELD_MAP')
+            fields = schema['fields']
+            ids = set()
+            for field in fields:
+                if (not isinstance(field, dict)
+                        or any(not isinstance(field.get(key), str) or not field[key].strip()
+                               for key in ('id', 'name', 'fieldKey'))
+                        or field['id'] in ids):
+                    raise MasterError('Invalid MASTER_LIST_FIELD_MAP')
+                ids.add(field['id'])
+            metadata_source = 'MASTER_LIST_FIELD_MAP'
+        else:
+            fields = client.get(API + '/locations/' + LOCATION + '/customFields').get('customFields')
+            metadata_source = 'live_customFields'
         if not isinstance(fields, list):
             raise MasterError('Custom field metadata missing')
+        report.update(metadata_source=metadata_source,
+                      metadata_sha256=digest({'locationId': LOCATION, 'fields': fields}))
         contacts, contact_stats = fetch_contacts(client.get)
         report.update(contact_stats)
         history, history_stats = load_history(args.repo)

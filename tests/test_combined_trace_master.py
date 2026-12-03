@@ -348,6 +348,98 @@ class EntrypointTests(unittest.TestCase):
         self.assertEqual(evidence[0]['notes'], [{'body': 'PRIVATE live-linked hold note'}])
         self.assertIn('not cleared', row['Hold reason'])
 
+    def test_cli_trusted_field_map_bypasses_unavailable_metadata_for_audit_and_apply(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from tests.test_combined_trace_safety import MemoryTransport
+        schema = {'locationId': m.LOCATION, 'fields': [
+            {'id': 'PRIVATEfield', 'name': 'PRIVATE field name', 'fieldKey': 'contact.phone_2'}]}
+        calls = []
+        class Client:
+            def __init__(self, env): pass
+            def get(self, url):
+                calls.append(url)
+                if url.endswith('/customFields'):
+                    raise m.MasterError('CRM HTTP read failed')
+                if url.endswith('/notes'):
+                    return {'notes': [{'body': 'PRIVATE live note'}]}
+                return {'contacts': [dict(id='testcrm', locationId=m.LOCATION,
+                    phone=2105550100, tags=[m.TAG],
+                    customFields=[{'id': 'PRIVATEfield', 'value': '2105550101'}])], 'meta': {'total': 1}}
+        for mode in ('audit', 'apply'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory, patch.object(
+                    m, 'load_history', return_value=([], {'revisions_parsed': 0})):
+                transport = MemoryTransport()
+                transport.snapshot['rows'][m.legacy.QUEUE] = [['doc_num', 'first', 'last', 'prop_address']]
+                transport.snapshot['notes'][m.legacy.QUEUE] = {}
+                transport.snapshot['meta']['sheets'].append({'properties': {
+                    'sheetId': 1, 'title': m.legacy.QUEUE,
+                    'gridProperties': {'rowCount': 1, 'columnCount': 4}}})
+                path = Path(directory) / 'report.json'
+                logs = []
+                code = m.main(['--mode', mode, '--expected-imported', '1', '--expected-historical', '0',
+                               '--summary', str(path)], environ={'GOOGLE_CREDENTIALS': '{}',
+                               'MASTER_LIST_FIELD_MAP': json.dumps(schema)},
+                              transport_factory=lambda info, mode: transport, client_factory=Client, log=logs.append)
+                self.assertEqual(code, 0)
+                report = json.loads(path.read_text())
+                self.assertTrue(report['verified'])
+                self.assertEqual(report['metadata_source'], 'MASTER_LIST_FIELD_MAP')
+                self.assertEqual(report['metadata_sha256'], m.digest(schema))
+                self.assertEqual(report['notes_contacts'], 1)
+                self.assertNotIn('PRIVATE', path.read_text() + ''.join(logs))
+                self.assertEqual(transport.writes, int(mode == 'apply'))
+                if mode == 'apply':
+                    self.assertEqual(transport.snapshot['rows'][m.TARGET][1][m.HEADERS.index('Phone 2')],
+                                     '2105550101')
+        self.assertFalse(any(url.endswith('/customFields') for url in calls))
+        self.assertEqual(sum(url.endswith('/notes') for url in calls), 2)
+        self.assertEqual(sum('/contacts/?' in url for url in calls), 2)
+
+    def test_cli_invalid_field_maps_fail_closed_before_reads_or_writes(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import Mock, patch
+        field = {'id': 'PRIVATEfield', 'name': 'PRIVATE name', 'fieldKey': 'contact.phone_2'}
+        invalid = ['PRIVATE malformed JSON', ' ', 'null', '[]', 'false',
+                   json.dumps({'fields': [field]}),
+                   json.dumps({'locationId': 'PRIVATEwrong', 'fields': [field]}),
+                   json.dumps({'locationId': m.LOCATION, 'fields': []}),
+                   json.dumps({'locationId': m.LOCATION, 'fields': {}}),
+                   json.dumps({'locationId': m.LOCATION, 'fields': [field, field]}),
+                   json.dumps({'locationId': m.LOCATION, 'fields': [None]})]
+        for key in ('id', 'name', 'fieldKey'):
+            invalid.append(json.dumps({'locationId': m.LOCATION,
+                                       'fields': [{k: v for k, v in field.items() if k != key}]}))
+            for value in ('', ' \t', None, 123, True, [], {}):
+                invalid.append(json.dumps({'locationId': m.LOCATION, 'fields': [dict(field, **{key: value})]}))
+        for raw in invalid:
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as directory, patch.object(m, 'load_history') as history:
+                client, transport_factory, logs = Mock(), Mock(), []
+                path = Path(directory) / 'report.json'
+                code = m.main(['--mode', 'apply', '--expected-imported', '0', '--expected-historical', '0',
+                               '--summary', str(path)], environ={'MASTER_LIST_FIELD_MAP': raw},
+                              client_factory=lambda env: client, transport_factory=transport_factory, log=logs.append)
+                self.assertEqual(code, 1)
+                report = json.loads(path.read_text())
+                self.assertFalse(report['verified'])
+                self.assertEqual(report.get('error'), 'Invalid MASTER_LIST_FIELD_MAP')
+                client.get.assert_not_called()
+                history.assert_not_called()
+                transport_factory.assert_not_called()
+                self.assertNotIn('PRIVATE', path.read_text() + ''.join(logs))
+
+    def test_workflow_binds_optional_field_map_without_automatic_triggers(self):
+        from pathlib import Path
+        import yaml
+        workflow = yaml.load((Path(__file__).resolve().parents[1] /
+                              '.github/workflows/combined_trace_master.yml').read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual(set(workflow['on']), {'workflow_dispatch'})
+        step = next(step for step in workflow['jobs']['combine']['steps']
+                    if step.get('run', '').startswith('python scraper/combined_trace_master.py'))
+        self.assertEqual(step['env'].get('MASTER_LIST_FIELD_MAP'), '${{ secrets.MASTER_LIST_FIELD_MAP }}')
+
     def test_cli_reads_notes_and_reports_only_counts_and_digests(self):
         self.assertTrue(hasattr(m, 'main'), 'Runnable entrypoint missing')
         import tempfile
@@ -377,6 +469,8 @@ class EntrypointTests(unittest.TestCase):
             self.assertEqual(code, 0)
             report = json.loads(path.read_text())
             self.assertEqual(report['dealmachine_rows'], 1)
+            self.assertEqual(report['metadata_source'], 'live_customFields')
+            self.assertEqual(report['metadata_sha256'], m.digest({'locationId': m.LOCATION, 'fields': []}))
             self.assertEqual(report['notes_contacts'], 1)
             self.assertTrue(report['verified'])
             self.assertNotIn('PRIVATE', path.read_text() + ''.join(logs))
