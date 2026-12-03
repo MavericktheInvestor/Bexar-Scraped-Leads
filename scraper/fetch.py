@@ -1056,6 +1056,11 @@ async def main():
         "with_address": with_addr,
         "records":      motivated,
     }
+    if local_path:
+        run_id = os.environ.get("GITHUB_RUN_ID", "")
+        source_digest = os.environ.get("LOCAL_SOURCE_SHA256", "")
+        if re.fullmatch(r"[1-9][0-9]{0,19}", run_id) and re.fullmatch(r"[0-9a-f]{64}", source_digest):
+            payload.update(processing_run_id=run_id, source_sha256=source_digest)
     for dest in [DASH_DIR/"records.json",DATA_DIR/"records.json"]:
         dest.write_text(json.dumps(payload,indent=2,default=str))
         print(f"💾 {dest}")

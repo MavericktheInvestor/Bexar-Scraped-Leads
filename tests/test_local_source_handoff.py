@@ -309,6 +309,77 @@ def synthetic_published_manifest(lookback_days) -> dict:
 
 
 class PublisherTests(unittest.TestCase):
+    def test_dispatch_details_require_exact_positive_id_and_allowlisted_urls(self):
+        from scraper import local_source_handoff as h
+        good = dict(workflow_run_id=123,
+            run_url=f'https://api.github.com/repos/{h.REPOSITORY}/actions/runs/123',
+            html_url=f'https://github.com/{h.REPOSITORY}/actions/runs/123')
+        h._validate_dispatch_response(good)
+        invalid = [None, {}, [], dict(good, extra=1)]
+        invalid += [dict(good, workflow_run_id=x) for x in (True, 0, -1, '123', 123.0)]
+        invalid += [dict(good, **{field: value}) for field in ('run_url', 'html_url')
+                    for value in ('https://evil.invalid/123', None, good[field] + '?other=1',
+                                  good[field].replace('/123', '/124'))]
+        for response in invalid:
+            with self.subTest(response=response), self.assertRaises(ValueError):
+                h._validate_dispatch_response(response)
+
+    def test_progress_persists_actual_commit_blob_and_dispatch_boundaries(self):
+        import base64
+        from unittest.mock import patch
+        from scraper import local_source_handoff as h
+        events, uploaded, methods = [], [], []
+        def gh(args, payload=None, allow_missing=False):
+            if '--method' in args:
+                method = args[args.index('--method') + 1]
+                methods.append(method)
+                if method == 'PUT':
+                    uploaded.append(base64.b64decode(payload['content']))
+                    return json.dumps({'commit': {'sha': 'a' * 40}}).encode()
+                self.assertEqual(events[-1]['state'], 'dispatch_started')
+                self.assertIs(payload['return_run_details'], True)
+                self.assertIn('X-GitHub-Api-Version: 2022-11-28', args)
+                return json.dumps(dict(workflow_run_id=12345,
+                    run_url=f'https://api.github.com/repos/{h.REPOSITORY}/actions/runs/12345',
+                    html_url=f'https://github.com/{h.REPOSITORY}/actions/runs/12345')).encode()
+            if uploaded:
+                return readback_fixture(uploaded[0], '/git/blobs/' in args[-1])
+            return None if allow_missing else b''
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'NOTLIVE.json'
+            path.write_text(json.dumps(synthetic_published_manifest(7)))
+            with patch.object(h, '_utcnow', return_value=NOW), patch.object(h, '_gh', side_effect=gh):
+                digest = h.publish_source(path, progress=events.append)
+        self.assertEqual([e['state'] for e in events], ['uploaded', 'source_verified', 'dispatch_started', 'dispatch_accepted'])
+        self.assertEqual(events[0]['source_commit'], 'a' * 40)
+        self.assertEqual(events[1]['source_blob_sha'], json.loads(readback_fixture(uploaded[0]))['sha'])
+        self.assertEqual(events[2]['dispatch_started_at'], NOW.isoformat())
+        self.assertEqual(events[3]['dispatch_response']['workflow_run_id'], 12345)
+        self.assertEqual(digest, hashlib.sha256(uploaded[0]).hexdigest())
+        self.assertEqual(methods, ['PUT', 'POST'])
+
+    def test_progress_write_failure_stops_before_dispatch(self):
+        import base64
+        from unittest.mock import patch
+        from scraper import local_source_handoff as h
+        methods, uploaded = [], []
+        def gh(args, payload=None, allow_missing=False):
+            if '--method' in args:
+                method = args[args.index('--method') + 1]
+                methods.append(method)
+                uploaded.append(base64.b64decode(payload['content']))
+                return json.dumps({'commit': {'sha': 'a' * 40}}).encode()
+            return None if allow_missing else b''
+        def broken(event):
+            raise OSError('receipt unavailable')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'NOTLIVE.json'
+            path.write_text(json.dumps(synthetic_published_manifest(7)))
+            with patch.object(h, '_utcnow', return_value=NOW), patch.object(h, '_gh', side_effect=gh):
+                with self.assertRaises(OSError):
+                    h.publish_source(path, progress=broken)
+        self.assertEqual(methods, ['PUT'])
+
     def test_manifest_lookback_drives_bounds_and_dispatch_for_seven_and_ninety_days(self):
         """NOT LIVE: all GitHub boundaries use synthetic JSON/base64 responses."""
         import base64
@@ -633,7 +704,9 @@ class PublisherTests(unittest.TestCase):
         with patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0, b'ok', b'')) as run:
             self.assertEqual(h._gh(['api', 'fixed'], {'content':'fixture'}), b'ok')
             args, kwargs = run.call_args
-            self.assertEqual(args[0], ['gh', 'api', 'fixed'])
+            import os
+            expected_executable = 'C:/Program Files/GitHub CLI/gh.exe' if os.name == 'nt' else 'gh'
+            self.assertEqual(args[0], [expected_executable, 'api', 'fixed'])
             self.assertEqual(json.loads(kwargs['input']), {'content':'fixture'})
             self.assertNotIn('shell', kwargs)
         for stderr, missing in [(b'not found (HTTP 404)', True), (b'sensitive diagnostic', False)]:
