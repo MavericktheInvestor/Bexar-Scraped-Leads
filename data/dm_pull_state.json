@@ -1,8 +1,8 @@
 {
-  "page": 26,
+  "page": 31,
   "offset": 0,
-  "total_pulled": 8375,
-  "last_run": "2026-12-03",
+  "total_pulled": 8387,
+  "last_run": "2026-12-04",
   "anchor": "people",
-  "note": "Completed pages 21-25 today (0 new leads). Dataset has 4791 total people / 48 pages. All pages 21-25 fully saturated (dataset fully cycled). Next run starts page 26."
+  "note": "Pulled pages 26-30 on 2026-12-04. 12 new leads. Running total: 8387. Next run starts page 31."
 }
